@@ -1,15 +1,6 @@
-"""
-train_gpt_simple_muonh.py
+"""Track 3 Heavyball MuonH (#267) trainer.
 
-This file descends from the [NanoGPT speedrun](https://github.com/KellerJordan/modded-nanogpt).
-It was prepared as a simplified version of the speedrun for use in neural net optimization research.
-
-Differs from `train_gpt_simple.py` only in the init and the optimizer: the matrix-parameter
-Muon update is replaced by MuonH (the same Newton-Schulz orthogonalised direction, applied
-via a hyperball projection that preserves the Frobenius norm of every hidden 2D weight
-matrix at every step), and the residual-side projections / mlp.fc are initialised with
-per-module multipliers on the default Kaiming init so MuonH has non-zero matrices to operate
-on from step 0.
+Direction preparation is separate from the hyperball weight update.
 """
 
 import os
@@ -25,6 +16,15 @@ from torch import Tensor, nn
 from torch.optim import AdamW
 import torch.nn.functional as F
 import torch.distributed as dist
+
+
+def hyperball_step(W: Tensor, direction: Tensor, lr: float, eps: float = 1e-10) -> Tensor:
+    """Take the ordinary H step; preserve the upstream scalar operation order."""
+    p_norm = W.norm()
+    u_norm = direction.norm()
+    new_param = W - lr * direction * p_norm / torch.clamp(u_norm, min=eps)
+    new_norm = torch.clamp(new_param.norm(), min=eps)
+    return new_param / new_norm * p_norm
 
 
 ########################################
@@ -200,19 +200,6 @@ def muon_update(grad, momentum, mu=0.95, nesterov=True):
     return update
 
 
-@torch.no_grad()
-def scale_invariant_update_(param: Tensor, update: Tensor, lr: float, eps: float = 1e-10) -> None:
-    """Hyperball-constrained step: take a Muon-orthogonalised update of size lr * ||param||,
-    then renormalise back onto the Frobenius sphere of the parameter's initial radius. Preserves
-    ||param|| exactly across training; the invariant lets us drop weight decay on hidden
-    matrices entirely (the constraint already prevents norm growth)."""
-    p_norm = param.norm()
-    u_norm = update.norm()
-    new_param = param - lr * update * p_norm / torch.clamp(u_norm, min=eps)
-    new_norm = torch.clamp(new_param.norm(), min=eps)
-    param.copy_(new_param / new_norm * p_norm)
-
-
 class MuonH(torch.optim.Optimizer):
     """MuonH: same Newton-Schulz orthogonalised direction as Muon, applied via a Frobenius-
     norm-preserving hyperball projection. Used here for ALL hidden 2D weight matrices —
@@ -224,21 +211,33 @@ class MuonH(torch.optim.Optimizer):
         super().__init__(params, defaults)
 
     @torch.no_grad()
-    def step(self):
+    def prepare_directions(self):
+        """Advance owned history once; broadcast directions, not updated weights."""
+        directions = {}
         world_size = dist.get_world_size()
         rank = dist.get_rank()
         for group in self.param_groups:
             params = group["params"]
-            params_pad = params + [torch.empty_like(params[-1])] * (world_size - len(params) % world_size)
-            for base_i in range(0, len(params), world_size):
-                if base_i + rank < len(params):
-                    p = params[base_i + rank]
+            for i, p in enumerate(params):
+                if i % world_size == rank:
                     state = self.state[p]
-                    if len(state) == 0:
+                    if "momentum" not in state:
                         state["momentum"] = torch.zeros_like(p)
-                    update = muon_update(p.grad, state["momentum"], mu=group["mu"])
-                    scale_invariant_update_(p, update, group["lr"])
-                dist.all_gather(params_pad[base_i:base_i + world_size], params_pad[base_i + rank])
+                    update = muon_update(p.grad.clone(), state["momentum"], mu=group["mu"])
+                else:
+                    update = torch.empty_like(p, dtype=torch.bfloat16)
+                dist.broadcast(update, src=i % world_size)
+                directions[p] = update
+
+        return directions
+
+    @torch.no_grad()
+    def step(self):
+        directions = self.prepare_directions()
+        for group in self.param_groups:
+            for W in group["params"]:
+                if W in directions:
+                    W.copy_(hyperball_step(W, directions[W], group["lr"]))
 
 
 ########################################
