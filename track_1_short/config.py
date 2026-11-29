@@ -23,7 +23,7 @@ class Hyperparameters:
     val_batch_size: int = 4 * 64 * 1024 * 8
     # schedule: the base step count of the main stages (SCHEDULE_GROWTH_STEPS are added on top), then
     # the extension stage. The override is for step-count sweeps (the sweeps of record #360).
-    # 981 scheduled + SCHEDULE_GROWTH_STEPS (52) + num_extension_iterations (20) = 1053 steps in all.
+    # 981 scheduled + SCHEDULE_GROWTH_STEPS (48) + num_extension_iterations (20) = 1049 steps in all.
     num_scheduled_iterations: int = int(os.environ.get("NUM_SCHEDULED_ITERATIONS", "981"))
     num_extension_iterations: int = 20
     # evaluation and logging
@@ -67,7 +67,8 @@ STAGE_DURATIONS = [d / sum(STAGE_DURATIONS) for d in STAGE_DURATIONS]
 TAPER_DURATION = 0.06
 # Record #360 grew its run by 52 steps without re-deriving the fractions: the extra steps all go to
 # the batch-24 stage (index 2), which keeps every later boundary's Adam-step (odd/even) parity.
-SCHEDULE_GROWTH_STEPS = 52
+# Trimmed by 4 steps (52 -> 48, 1049 total, preserving mod-4 parity) with centered mask-aware SSMax.
+SCHEDULE_GROWTH_STEPS = 48
 SCHEDULE_GROWTH_STAGE = 2
 # The CPLM <copy> gate (perf/kernels/cplm.py) is the vocabulary's first padding row, so lm_head needs no new row;
 # the sampled softmax always keeps it in its candidate set (sampled_softmax.py).

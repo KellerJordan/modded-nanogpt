@@ -9,9 +9,10 @@ negative part lives only on the target columns (the MTP targets and the prefix t
 column of the CPLM mixture can carry either sign on any row, so it is left out of the sample and added exactly. The
 resulting dW is unbiased; dX stays exact (dense GEMM).
 
-Only SampledCPLMCrossEntropy.backward calls this, and only for at least MIN_ROWS rows (as in #382): the full-softmax
-stages keep the dense backward. COUNTER is a device tensor the captured graphs bake: main() creates it once (init), and
-the address census (perf/cuda_graphs/baked_addresses.py) checks that it survives the post-warmup reset.
+Both SampledCPLMCrossEntropy.backward and FusedCPLMCrossEntropy.backward call this whenever n_rows >= MIN_ROWS
+(including Stage 3 Taper full-vocab steps; smaller stages such as Stage 4 extension stay dense). COUNTER is a device
+tensor the captured graphs bake: main() creates it once (init), and the address census
+(perf/cuda_graphs/baked_addresses.py) checks that it survives the post-warmup reset.
 """
 import torch
 import triton

@@ -543,15 +543,22 @@ class FusedCPLMCrossEntropy(torch.autograd.Function):
         losses, grad_input, d_pc, d_as = _run(logits, targets, mtp_weights, prefix_targets, prefix_weight, p_copy,
                                               a_sink, copy_col, grad_s)
         # The backward's mat2 needs w_f8.T column-major, so it takes the ROW-major cache.
-        ctx.save_for_backward(x_f8, w_f8_row, grad_input, d_pc, d_as)
+        ctx.save_for_backward(x_f8, w_f8_row, grad_input, d_pc, d_as,
+                              copy_col.to(torch.int32).contiguous(),
+                              targets.contiguous(), prefix_targets.contiguous())
         ctx.scales = (x_s, w_s, grad_s)
+        ctx.n_predict = mtp_weights.shape[0]
         return losses
 
     @staticmethod
     def backward(ctx, grad_output):
-        x_f8, w_f8_row, grad_input, d_pc, d_as = ctx.saved_tensors
-        x_s, w_s, grad_s = ctx.scales
-        grad_x, grad_w = _ce_backward_gemms(grad_input, w_f8_row, x_f8, x_s, w_s, grad_s)
+        x_f8, w_f8_row, grad_input, d_pc, d_as, copy_col, targets, prefix_targets = ctx.saved_tensors
+        if grad_input.shape[0] >= sampled_head.MIN_ROWS:
+            # Stage 3 Taper full-vocab sampled dW (positive part 1 row in GROUP, negative part & <copy> exact; dX exact).
+            grad_x, grad_w = sampled_head.ce_backward(
+                grad_input, w_f8_row, x_f8, *ctx.scales, ctx.n_predict, copy_col, targets, prefix_targets)
+        else:
+            grad_x, grad_w = _ce_backward_gemms(grad_input, w_f8_row, x_f8, *ctx.scales)
         # The logit gradients assume d(loss.sum())/d(loss_i) = 1 (folded in by the forward); the copy branch uses
         # grad_output. One slot per forward input; grad_w lands on lm_head_weight.
         return (grad_x, None, None, None, None, grad_w, None, None, None, None, None,
