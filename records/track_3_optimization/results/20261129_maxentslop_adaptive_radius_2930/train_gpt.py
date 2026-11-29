@@ -1,36 +1,6 @@
-"""
-Hi reader, sorry this method is still slop. It is more principled than k-maxwell from #357 and #359.
-It is not yet a complete theory of momentum, nor would I necessarily recommend it yet outside nanogpt.
-I'm PRing this since the gains appear to be legitimate and I want others in the community to be able
-to build on top of these findings while I figure out why this works. -- @jeffreycider
+"""Track 3 MaxEntSlop MuonH (#368) trainer.
 
-MaxEntSlop first-moment variant of PR #351's MuonH fast-slow-decay trainer.
-
-From step 750 the momentum direction is a weighted sum of the parameter's last
-256 gradients (weight for age 0 = the current gradient, age 1 = the previous
-one, ...). The 256 weights, a MomentumKernel, are solved at startup from a
-MomentumDesiderata (mean gradient age, log-age moment, the two newest weights)
-and anneal linearly from an early kernel (mean age 90 steps) to a late kernel
-(mean age 24.05 steps) over the rest of training. The temporal weights and
-radial adjustment change the input to Newton-Schulz. Its numerical calculation,
-the sphere retraction, parameter groups and auxiliary AdamW are inherited from
-the parent trainer. Learning-rate values are specified by the launch command
-below.
-
-The measured intervention also sets, before Newton-Schulz, the part of the
-momentum sum parallel to the current parameter matrix. Its length is 0.044
-times the norm of the weight-perpendicular part, and it keeps the sign of the
-original weight-parallel part. No history age enters this rule. This placement
-and ratio are measured; why they help remains open.
-
-The gradient history is recorded from step 0. The measured tuning configuration
-uses the following explicit clock and ending learning rate; the script defaults
-do not reproduce it. Confirmation across eight consecutive seeds on this exact
-standalone script remains required before a record claim.
-
-  torchrun --standalone --nproc_per_node=8 \
-      train_gpt_muonh_maxentslop_gamma.py \
-      --train_steps 3045 --min_lr 0.000349 --seed 0
+Direction preparation is separate from the hyperball weight update.
 """
 
 import os
@@ -51,6 +21,15 @@ from torch import Tensor, nn
 from torch.optim import AdamW
 import torch.nn.functional as F
 import torch.distributed as dist
+
+
+def hyperball_step(W: Tensor, direction: Tensor, lr: float, eps: float = 1e-10) -> Tensor:
+    """Take the ordinary H step; preserve the upstream scalar operation order."""
+    p_norm = W.norm()
+    u_norm = direction.norm()
+    new_param = W - lr * direction * p_norm / torch.clamp(u_norm, min=eps)
+    new_norm = torch.clamp(new_param.norm(), min=eps)
+    return new_param / new_norm * p_norm
 
 # Parse arguments (must handle torchrun's extra args)
 parser = argparse.ArgumentParser()
@@ -375,43 +354,36 @@ def muon_update_maxentslop(grad: Tensor, momentum_direction: Tensor) -> Tensor:
     update *= max(1, grad.size(-2) / grad.size(-1))**0.5
     return update
 
-def scale_invariant_update_(param: Tensor, update: Tensor, lr: float, eps: float = 1e-10) -> None:
-    """Hyperball-constrained step: take a Muon-orthogonalised update of size lr * ||param||,
-    then renormalise back onto the Frobenius sphere of the parameter's initial radius. Preserves
-    ||param|| exactly across training; the invariant lets us drop weight decay on hidden
-    matrices entirely (the constraint already prevents norm growth)."""
-    p_norm = param.norm()
-    u_norm = update.norm()
-    new_param = param - lr * update * p_norm / torch.clamp(u_norm, min=eps)
-    new_norm = torch.clamp(new_param.norm(), min=eps)
-    param.copy_(new_param / new_norm * p_norm)
-
 class MuonH(torch.optim.Optimizer):
     """MuonH: same Newton-Schulz orthogonalised direction as Muon, applied via a Frobenius-
     norm-preserving hyperball projection. Used here for ALL hidden 2D weight matrices —
     q, k, v, mlp.fc, attn.proj, mlp.proj — under non-zero (Kaiming-derived) init."""
-    def __init__(self, params, lr=0.014, mu=0.95):
+    def __init__(self, params, lr=0.014, mu=0.95, kernel_start=None, kernel_end=None):
         assert isinstance(params, list) and len(params) >= 1 and isinstance(params[0], torch.nn.Parameter)
         params = sorted(params, key=lambda x: x.size(), reverse=True)
-        defaults = dict(lr=lr, mu=mu)
+        defaults = dict(lr=lr, mu=mu, kernel_start=kernel_start, kernel_end=kernel_end)
         super().__init__(params, defaults)
         self._step = 0
         self.early_momentum_kernel = early_momentum_kernel
         self.late_momentum_kernel = late_momentum_kernel
+        if kernel_start is not None:
+            self.early_momentum_kernel = solve_for_momentum_kernel_given_desiderata(MomentumDesiderata(*kernel_start))
+        if kernel_end is not None:
+            self.late_momentum_kernel = solve_for_momentum_kernel_given_desiderata(MomentumDesiderata(*kernel_end))
         self.history_length = MAXENTSLOP_HISTORY_LENGTH
 
     @torch.no_grad()
-    def step(self):
+    def prepare_directions(self):
+        """Advance owned history once; broadcast directions, not updated weights."""
+        directions = {}
         world_size = dist.get_world_size()
         rank = dist.get_rank()
         for group in self.param_groups:
             params = group["params"]
-            params_pad = params + [torch.empty_like(params[-1])] * (world_size - len(params) % world_size)
-            for base_i in range(0, len(params), world_size):
-                if base_i + rank < len(params):
-                    p = params[base_i + rank]
+            for i, p in enumerate(params):
+                if i % world_size == rank:
                     state = self.state[p]
-                    if len(state) == 0:
+                    if "momentum" not in state:
                         state["momentum"] = torch.zeros_like(p)
                         state["history"] = RawGradientHistory(self.history_length, p.numel(), p.device)
                     state["history"].push(p.grad)
@@ -432,10 +404,22 @@ class MuonH(torch.optim.Optimizer):
                         momentum_direction = (tangent + target_coefficient * parameter).flatten()
                         update = muon_update_maxentslop(p.grad, momentum_direction)
                     else:
-                        update = muon_update(p.grad, state["momentum"], mu=group["mu"])
-                    scale_invariant_update_(p, update, group["lr"])
-                dist.all_gather(params_pad[base_i:base_i + world_size], params_pad[base_i + rank])
+                        update = muon_update(p.grad.clone(), state["momentum"], mu=group["mu"])
+                else:
+                    update = torch.empty_like(p, dtype=torch.bfloat16)
+                dist.broadcast(update, src=i % world_size)
+                directions[p] = update
         self._step += 1
+
+        return directions
+
+    @torch.no_grad()
+    def step(self):
+        directions = self.prepare_directions()
+        for group in self.param_groups:
+            for W in group["params"]:
+                if W in directions:
+                    W.copy_(hyperball_step(W, directions[W], group["lr"]))
 
 
 ########################################
