@@ -1,17 +1,6 @@
-"""
-train_gpt_simple_adamh.py
+"""Track 3 AdamH (#272) trainer.
 
-This file descends from the [NanoGPT speedrun](https://github.com/KellerJordan/modded-nanogpt).
-It was prepared as a simplified version of the speedrun for use in neural net optimization research.
-
-Differs from `train_gpt_simple.py` only in the init and the optimizer: the matrix-parameter
-Muon update is replaced by AdamH (Adam preconditioning of the gradient followed by a
-hyperball projection that preserves the Frobenius norm of every hidden 2D weight matrix at
-every step). The residual-side projections / mlp.fc are initialised with per-module
-multipliers on the default Kaiming init so AdamH has non-zero matrices to operate on from
-step 0. AdamH hidden-matrix hyperparameters follow the AdamW baseline of this benchmark:
-betas=(0.9, 0.95), eps=1e-8, warmup_steps=250, no weight decay (the hyperball constraint
-already prevents norm growth).
+Direction preparation is separate from the hyperball weight update.
 """
 
 import os
@@ -27,6 +16,15 @@ from torch import Tensor, nn
 from torch.optim import AdamW
 import torch.nn.functional as F
 import torch.distributed as dist
+
+
+def hyperball_step(W: Tensor, direction: Tensor, lr: float, eps: float = 1e-10) -> Tensor:
+    """Take the ordinary H step; preserve the upstream scalar operation order."""
+    p_norm = W.norm()
+    u_norm = direction.norm()
+    new_param = W - lr * direction * p_norm / torch.clamp(u_norm, min=eps)
+    new_norm = torch.clamp(new_param.norm(), min=eps)
+    return new_param / new_norm * p_norm
 
 
 ########################################
@@ -174,19 +172,6 @@ class GPT(nn.Module):
 #              Optimizer               #
 ########################################
 
-@torch.no_grad()
-def scale_invariant_update_(param: Tensor, update: Tensor, lr: float, eps: float = 1e-10) -> None:
-    """Hyperball-constrained step: take a preconditioned update of size lr * ||param||,
-    then renormalise back onto the Frobenius sphere of the parameter's initial radius. Preserves
-    ||param|| exactly across training; the invariant lets us drop weight decay on hidden
-    matrices entirely (the constraint already prevents norm growth)."""
-    p_norm = param.norm()
-    u_norm = update.norm()
-    new_param = param - lr * update * p_norm / torch.clamp(u_norm, min=eps)
-    new_norm = torch.clamp(new_param.norm(), min=eps)
-    param.copy_(new_param / new_norm * p_norm)
-
-
 class AdamH(torch.optim.Optimizer):
     """AdamH: Adam-preconditioned gradient (m_t / sqrt(v_t)+eps after bias correction)
     applied via a Frobenius-norm-preserving hyperball projection. Used here for ALL hidden
@@ -198,7 +183,9 @@ class AdamH(torch.optim.Optimizer):
         super().__init__(params, defaults)
 
     @torch.no_grad()
-    def step(self):
+    def prepare_directions(self):
+        """Advance moments once; return fixed directions without moving weights."""
+        directions = {}
         for group in self.param_groups:
             beta1, beta2 = group["betas"]
             eps = group["eps"]
@@ -206,7 +193,7 @@ class AdamH(torch.optim.Optimizer):
                 if p.grad is None:
                     continue
                 state = self.state[p]
-                if len(state) == 0:
+                if "exp_avg" not in state:
                     state["step"] = 0
                     state["exp_avg"] = torch.zeros_like(p)
                     state["exp_avg_sq"] = torch.zeros_like(p)
@@ -219,7 +206,17 @@ class AdamH(torch.optim.Optimizer):
                 bc1 = 1 - beta1 ** step
                 bc2 = 1 - beta2 ** step
                 update = (exp_avg / bc1) / ((exp_avg_sq / bc2).sqrt() + eps)
-                scale_invariant_update_(p, update, group["lr"])
+                directions[p] = update
+        return directions
+
+
+    @torch.no_grad()
+    def step(self):
+        directions = self.prepare_directions()
+        for group in self.param_groups:
+            for W in group["params"]:
+                if W in directions:
+                    W.copy_(hyperball_step(W, directions[W], group["lr"]))
 
 
 ########################################
