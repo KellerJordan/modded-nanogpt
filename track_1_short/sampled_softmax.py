@@ -31,9 +31,10 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor
 
-from track_1_short.perf.kernels.transpose import transpose_copy
 from track_1_short.perf.sampled_softmax_overlap import CandidateStaging, StagedCandidates
 from track_1_short.schedule import TrainingSchedule
 
@@ -50,6 +51,22 @@ CANDIDATES_BY_STAGE = {
 ALL_CANDIDATE_COUNTS = tuple(sorted({p for counts in CANDIDATES_BY_STAGE.values() for p in counts}))
 # Coprime with the vocabulary, so k * stride mod V is a permutation (record #360).
 NEGATIVE_STRIDE = 20011
+
+
+@triton.jit
+def _gather_dual_fp8_kernel(SRC, CAND, ROWS, ROWS_T, P, D, src_stride_v,
+                            BLOCK_P: tl.constexpr, BLOCK_D: tl.constexpr):
+    """Fused gather + dual layout emission: writes both (P, D) and (D, P) e4m3 views in one pass."""
+    pid_p = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    mp = offs_p < P
+    md = offs_d < D
+    c = tl.load(CAND + offs_p, mask=mp, other=0).to(tl.int64)
+    tile = tl.load(SRC + c[:, None] * src_stride_v + offs_d[None, :], mask=mp[:, None] & md[None, :], other=0)
+    tl.store(ROWS + offs_p[:, None].to(tl.int64) * D + offs_d[None, :], tile, mask=mp[:, None] & md[None, :])
+    tl.store(ROWS_T + offs_d[:, None].to(tl.int64) * P + offs_p[None, :], tl.trans(tile), mask=md[:, None] & mp[None, :])
 
 
 def _stage_index(schedule: TrainingSchedule, step: int) -> int:
@@ -240,11 +257,17 @@ class SampledSoftmax:
         self.staging.mark_readers_done()
 
     def _gather_rows(self, lm_head_f8_col: Tensor, P: int, inputs: SampledLoss):
-        """Copy the candidates' rows out of the fp8 lm_head cache and rebuild C's inverse map."""
+        """Copy the candidates' rows out of the fp8 lm_head cache (both layouts in one pass) and rebuild C's inverse map."""
         cand = self.candidates[:P]
         # The cache is (D, V) with strides (1, D), so its transpose is a contiguous (V, D) row table;
         # the uint8 views move identical bytes.
-        torch.index_select(lm_head_f8_col.T.view(torch.uint8), 0, cand, out=inputs.rows.view(torch.uint8))
-        transpose_copy(inputs.rows.view(torch.uint8), inputs.rows_t.view(torch.uint8))
+        src = lm_head_f8_col.T.view(torch.uint8)
+        rows_u8 = inputs.rows.view(torch.uint8)
+        rows_t_u8 = inputs.rows_t.view(torch.uint8)
+        D = src.shape[1]
+        _gather_dual_fp8_kernel[(triton.cdiv(P, 128), triton.cdiv(D, 128))](
+            src, cand, rows_u8, rows_t_u8, P, D, src.stride(0),
+            BLOCK_P=128, BLOCK_D=128, num_warps=8, num_stages=2,
+        )
         inputs.vocab_pos.fill_(-1)
         inputs.vocab_pos.index_copy_(0, cand, self.arange[:P])
