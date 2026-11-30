@@ -31,15 +31,19 @@ class SparseUpdate(Protocol):
 # -----------------------------------------------------------------------------
 # ANVIL: twin-rail momentum + whitening cascade (record #360)
 
-# Six quintic spectral maps applied to the velocity Gram, re-derived for this run rather than
-# taken from the Polar Express reference (https://arxiv.org/pdf/2505.16932).
-ANVIL_MAPS = [
-    (3.923798038567, -6.095026865488, 3.905234618423),
-    (3.278126713798, -3.328923386476, 0.989127286973),
-    (3.505298394150, -5.137358782410, 1.968325560615),
-    (2.815058591845, -3.685181239622, 1.417196497642),
-    (2.245503932403, -2.443826979899, 0.963091710461),
-    (2.256537145403, -2.166840097229, 0.929501253245),
+# BF16-verified Tight-A quintic spectral maps (replaces the 6-step ANVIL cascade with 4 steps
+# on vo_bank/mlp_bank and 3 steps on qk_bank, paired with the tighter Gram norm bound below).
+ANVIL_4_TIGHTA_MAPS = [
+    (6.3700573732, -12.0391097251, 5.7454722383),
+    (3.6521592145,  -2.8663349214, 0.5913789783),
+    (2.5996389407,  -1.8568369336, 0.4277576735),
+    (2.0257607085,  -1.4693965753, 0.4407537025),
+]
+
+ANVIL_3_TIGHTA_MAPS = [
+    (5.6309812070,  -9.6724501702, 5.4502547728),
+    (3.5030126190,  -2.8698686779, 0.6455705196),
+    (2.2108929796,  -1.5069982175, 0.3619213271),
 ]
 
 # Twin-rail velocity. Rail 0 is fast (beta scheduled by get_rail_beta until RAIL_ENGAGE_STEP, then
@@ -47,9 +51,9 @@ ANVIL_MAPS = [
 # step the update reads the fast rail only; after it, RAIL_FAST_WEIGHT * fast + (1 - w) * slow.
 RAIL_FAST_BETA, RAIL_SLOW_BETA, RAIL_FAST_WEIGHT, RAIL_ENGAGE_STEP = 0.85, 0.98, 0.4385, 514
 
-# The cascade's input is divided by FROBENIUS_MARGIN * ||X||_F + FROBENIUS_EPS, which puts every
-# singular value safely below 1 where the maps converge (the margin and eps of record #360).
-FROBENIUS_MARGIN, FROBENIUS_EPS = 1.05, 1e-6
+# Tight spectral upper bound on the initial Gram A = X^T X (or X X^T):
+# sigma_max(X) <= sqrt(min(||A||_F, ||A||_inf)), computed directly on A with zero extra matmuls.
+TIGHTA_MARGIN, TIGHTA_EPS = 1.01, 1e-6
 # Banks whose matrices have more rows than this run the a*X + X@B step as two kernels instead of one
 # baddbmm (see anvil_cascade): true for mlp_bank (2816 rows), false for qk_bank (256) and vo_bank (768).
 SPLIT_BADDBMM_MIN_ROWS = 1024
@@ -57,14 +61,15 @@ SPLIT_BADDBMM_MIN_ROWS = 1024
 
 @torch.compile(dynamic=False, fullgraph=True) # Must use dynamic=False or else it's much slower
 def anvil_cascade(grad_chunk: torch.Tensor, velocity: torch.Tensor, momentum_t: torch.Tensor,
-                  split_baddbmm: bool, fast_beta_t: torch.Tensor, fast_weight_t: torch.Tensor):
-    """Twin-rail Nesterov momentum, then the ANVIL cascade that drives every singular value to ~1.
+                  split_baddbmm: bool, fast_beta_t: torch.Tensor, fast_weight_t: torch.Tensor,
+                  cascade_steps: int = 4):
+    """Twin-rail Nesterov momentum, then the Tight-A whitening cascade (4 steps for vo/mlp, 3 for qk).
 
     velocity is one fp32 [2, *chunk] tensor: rail 0 fast, rail 1 slow. Their blend gets a Nesterov
-    lookahead (momentum_t), is cast to bf16, normalized by its Frobenius norm, and whitened by
-    ANVIL_MAPS. momentum_t, fast_beta_t and fast_weight_t are 0-D device tensors (AnvilBank), so
-    per-step changes never recompile and a captured graph reads their current values.
+    lookahead (momentum_t), is cast to bf16, normalized by the tight Gram upper bound
+    sqrt(min(||A||_F, ||A||_inf)), and whitened by ANVIL_4_TIGHTA_MAPS or ANVIL_3_TIGHTA_MAPS.
     """
+    maps = ANVIL_3_TIGHTA_MAPS if cascade_steps == 3 else ANVIL_4_TIGHTA_MAPS
     grad_chunk = grad_chunk.float()
     momentum = momentum_t.to(grad_chunk.dtype)
     velocity[0].lerp_(grad_chunk, 1 - fast_beta_t.to(grad_chunk.dtype))
@@ -76,16 +81,18 @@ def anvil_cascade(grad_chunk: torch.Tensor, velocity: torch.Tensor, momentum_t: 
     X = g.bfloat16().contiguous()
     is_tall = g.size(-2) > g.size(-1)
 
-    # The first Gram is taken on the unnormalized X: its trace is ||X||_F^2, which gives the
-    # normalization for free; X and the Gram are then rescaled instead of recomputing.
+    # The first Gram is taken on the unnormalized X; min(||A||_F, ||A||_inf)^(1/2) tightly bounds
+    # sigma_max(X) without any extra matmul, and X and A are rescaled directly.
     if is_tall:
         # Tall: use Triton kernels with X^T @ X (small) and right multiplication
         A = torch.empty((*X.shape[:-2], X.size(-1), X.size(-1)), device=X.device, dtype=X.dtype)
         XTX(X, out=A)  # A = X.T @ X
-        tr = A.diagonal(dim1=-2, dim2=-1).float().sum(-1)[..., None, None]
-        d = tr.sqrt() * FROBENIUS_MARGIN + FROBENIUS_EPS
-        X = (X.float() / d).bfloat16()
-        A = (A.float() / d.square()).bfloat16()
+        Af = A.float()
+        af = Af.square().sum(dim=(-2, -1), keepdim=True).sqrt()
+        ainf = Af.abs().sum(dim=-1, keepdim=True).amax(dim=-2, keepdim=True)
+        inv_d = 1.0 / (torch.minimum(af, ainf).sqrt() * TIGHTA_MARGIN + TIGHTA_EPS)
+        X = (X.float() * inv_d).bfloat16()
+        A = (Af * (inv_d * inv_d)).bfloat16()
         B = torch.empty_like(A)
         C = torch.empty_like(X)
 
@@ -95,7 +102,7 @@ def anvil_cascade(grad_chunk: torch.Tensor, velocity: torch.Tensor, momentum_t: 
         else:
             aX_plus_XB = torch.baddbmm if X.ndim > 2 else torch.addmm
 
-        for k, (a, b, c) in enumerate(ANVIL_MAPS):
+        for k, (a, b, c) in enumerate(maps):
             if k > 0:
                 XTX(X, out=A)  # A = X.T @ X
             ba_plus_cAA(A, alpha=c, beta=b, out=B)  # B = b*A + c*(A@A)
@@ -115,10 +122,12 @@ def anvil_cascade(grad_chunk: torch.Tensor, velocity: torch.Tensor, momentum_t: 
         # Wide: use Triton kernels with X @ X^T (small) and left multiplication
         A = torch.empty((*X.shape[:-1], X.size(-2)), device=X.device, dtype=X.dtype)
         XXT(X, out=A)  # A = X @ X.mT
-        tr = A.diagonal(dim1=-2, dim2=-1).float().sum(-1)[..., None, None]
-        d = tr.sqrt() * FROBENIUS_MARGIN + FROBENIUS_EPS
-        X = (X.float() / d).bfloat16()
-        A = (A.float() / d.square()).bfloat16()
+        Af = A.float()
+        af = Af.square().sum(dim=(-2, -1), keepdim=True).sqrt()
+        ainf = Af.abs().sum(dim=-1, keepdim=True).amax(dim=-2, keepdim=True)
+        inv_d = 1.0 / (torch.minimum(af, ainf).sqrt() * TIGHTA_MARGIN + TIGHTA_EPS)
+        X = (X.float() * inv_d).bfloat16()
+        A = (Af * (inv_d * inv_d)).bfloat16()
         B = torch.empty_like(A)
         C = torch.empty_like(X)
 
@@ -128,7 +137,7 @@ def anvil_cascade(grad_chunk: torch.Tensor, velocity: torch.Tensor, momentum_t: 
         else:
             aX_plus_BX = torch.baddbmm if X.ndim > 2 else torch.addmm
 
-        for k, (a, b, c) in enumerate(ANVIL_MAPS):
+        for k, (a, b, c) in enumerate(maps):
             if k > 0:
                 XXT(X, out=A)  # A = X @ X.mT
             ba_plus_cAA(A, alpha=c, beta=b, out=B)  # B = b * A + c * A @ A
@@ -190,6 +199,7 @@ class AnvilBank:
     beta2: float          # the equalizer's EMA decay
     split_baddbmm: bool
     red_dim: int
+    cascade_steps: int
 
     def mutated(self) -> dict[str, Tensor]:
         """What the update writes."""
@@ -425,6 +435,7 @@ class AnvilAndAdam:
                 beta2=cfg.beta2,
                 split_baddbmm=chunk_shape[-2] > SPLIT_BADDBMM_MIN_ROWS,
                 red_dim=-1 if chunk_shape[-2] >= chunk_shape[-1] else -2,
+                cascade_steps=3 if cfg.label == "qk_bank" else 4,
             )
 
     def live_bank_state(self, label: str) -> dict[str, Tensor]:
@@ -746,17 +757,21 @@ class AnvilAndAdam:
 
     @staticmethod
     @torch.compile(dynamic=False, fullgraph=True)
-    def _sign_aligned_decay_update(p, mantissa, update, wd_tensor, lr_tensor, gate_src):
-        """
-        Sign-aligned (cautious) weight decay + parameter update: decay applies only where the
-        parameter and `gate_src` (the slow rail, a denoised gradient estimate) agree in sign.
-        wd_tensor is a 0-D device tensor, lr_tensor a [matrices, 1, 1] device tensor (per-matrix lr).
-        Mantissa is tracked to enable higher precision updates on bfloat16 parameters.
-        bfloat16 format: 1 sign bit + 8 exponent bits + 7 mantissa bits = 16 bits total
-        float32 format: 1 sign bit + 8 exponent bits + 23 mantissa bits = 32 bits total
-        """
+    def _fused_rail_eq_decay_update(p, mantissa, v_chunk, lane_energy, wd_tensor, lr_tensor,
+                                    gate_src, beta2: float, red_dim: int):
+        """Fused per-lane energy equalizer + sign-aligned (cautious) weight decay + uint16 master-weight
+        update in FP32, eliminating one full HBM round-trip of v_chunk."""
         assert p.dtype == mantissa.dtype == torch.uint16
-        update = update.float()
+        vf = v_chunk.float()
+        lane_power = vf.square().mean(dim=red_dim, keepdim=True)
+        lane_len = v_chunk.size(red_dim)
+        pre_norm = lane_power.sum(dim=(-2, -1), keepdim=True).mul(lane_len).sqrt()
+        lane_energy.lerp_(lane_power.to(dtype=lane_energy.dtype), 1.0 - beta2)
+        lane_gain = lane_energy.clamp_min(1e-10).rsqrt()
+        post_power = (lane_power * lane_len) * lane_gain.float().square()
+        post_norm = post_power.sum(dim=(-2, -1), keepdim=True).sqrt().clamp_min(1e-10)
+        eq_scale = lane_gain * (pre_norm / post_norm)
+        update = vf * eq_scale
         wd_factor = wd_tensor.to(torch.float32)
         lr_factor = lr_tensor.to(torch.float32)
         p_precise_raw = (p.to(torch.uint32) << 16) | mantissa.to(torch.uint32)
@@ -766,36 +781,18 @@ class AnvilAndAdam:
         p.copy_((p_precise_raw >> 16).to(torch.uint16))
         mantissa.copy_(p_precise_raw.to(torch.uint16))
 
-    @staticmethod
-    @torch.compile(dynamic=False, fullgraph=True)
-    def _rail_equalizer(v_chunk, lane_energy, beta2, red_dim):
-        """Equalize lanes (reduced over red_dim, the longer matrix dimension): each lane's update is
-        rescaled by the inverse root of an EMA of its mean squared update, then the whole matrix is
-        rescaled back to its pre-equalization norm. Low-rank, Adafactor-like variance estimate from
-        NorMuon (https://arxiv.org/pdf/2510.05491)."""
-        lane_power = v_chunk.float().square().mean(dim=red_dim, keepdim=True)
-        lane_len = v_chunk.size(red_dim)
-        pre_norm = lane_power.sum(dim=(-2, -1), keepdim=True).mul_(lane_len).sqrt_()
-        lane_energy.lerp_(lane_power.to(dtype=lane_energy.dtype), 1 - beta2)
-        lane_gain = lane_energy.clamp_min(1e-10).rsqrt_()
-        post_power = (lane_power * lane_len) * lane_gain.float().square()
-        post_norm = post_power.sum(dim=(-2, -1), keepdim=True).sqrt_()
-        eq_scale = lane_gain * (pre_norm / post_norm.clamp_min_(1e-10))
-        return v_chunk.mul_(eq_scale.type_as(v_chunk))
-
 
 def anvil_bank_update(bank: AnvilBank):
     """One bank's ANVIL update, from its reduce-scattered gradient (the body the optimizer-tail graphs capture)."""
-    # 1. Twin-rail Nesterov momentum + ANVIL whitening cascade
+    # 1. Twin-rail Nesterov momentum + Tight-A whitening cascade (4 steps for vo/mlp, 3 for qk)
     v_chunk = anvil_cascade(
         bank.grad, bank.velocity, bank.momentum,
         split_baddbmm=bank.split_baddbmm,
         fast_beta_t=bank.fast_beta, fast_weight_t=bank.fast_weight,
+        cascade_steps=bank.cascade_steps,
     )
-    # 2. Equalize per-lane update energy
-    v_chunk = AnvilAndAdam._rail_equalizer(v_chunk, bank.lane_energy, bank.beta2, bank.red_dim)
-    # 3. Update the parameter in place, with weight decay gated on the slow rail's sign. eff_lr is per
-    #    matrix: MLP c_proj gets 2x, frozen matrices 0.
-    AnvilAndAdam._sign_aligned_decay_update(
-        bank.p_slice.view(torch.uint16), bank.mantissa, v_chunk, bank.eff_wd, bank.eff_lr, bank.velocity[1],
+    # 2. Fused per-lane energy equalizer + sign-aligned cautious decay + fp32-mantissa parameter update
+    AnvilAndAdam._fused_rail_eq_decay_update(
+        bank.p_slice.view(torch.uint16), bank.mantissa, v_chunk, bank.lane_energy,
+        bank.eff_wd, bank.eff_lr, bank.velocity[1], bank.beta2, bank.red_dim,
     )
