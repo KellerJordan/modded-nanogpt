@@ -30,14 +30,17 @@ class BackgroundCanonicalMask:
 
     UPLOAD_CHUNKS = 10  # H2D chunks, one per poll_upload() call
 
-    def __init__(self, vocab_size: int, owner: bool, print0):
+    def __init__(self, vocab_size: int, owner: bool, print0, broadcast_from_owner: bool = False):
         self.vocab_size = vocab_size
         self.print0 = print0
+        self.owner = owner
+        self.broadcast_from_owner = broadcast_from_owner
         self.buf = self.ranks = self.pid = None
         self.pinned = False
         self.out = self.stream = self.uploaded = None
         self.next_chunk = 0
         self.path = None
+        self._bcast_work = None
         if owner:
             # /dev/shm file shared with the child
             nbytes = vocab_size * (vocab_size // 8)
@@ -126,11 +129,19 @@ class BackgroundCanonicalMask:
     def collect(self, out: Tensor):
         """Finish queueing the upload and make the current stream wait for it. No host sync."""
         assert self.pid is None, "collect before wait"
-        if self.buf is None:
-            return
-        while self.next_chunk < self.UPLOAD_CHUNKS:
-            self._upload_chunk(out)
-        torch.cuda.current_stream().wait_event(self.uploaded)
+        if self.buf is not None:
+            while self.next_chunk < self.UPLOAD_CHUNKS:
+                self._upload_chunk(out)
+            torch.cuda.current_stream().wait_event(self.uploaded)
+        if self.broadcast_from_owner:
+            self._bcast_work = dist.broadcast(out, src=0, async_op=True)
+            return self._bcast_work
+        return None
+
+    def wait_broadcast(self):
+        if self._bcast_work is not None:
+            self._bcast_work.wait()
+            self._bcast_work = None
 
     def release(self, out: Tensor):
         """Off the clock: release the host buffer and check that every rank holds the same mask."""

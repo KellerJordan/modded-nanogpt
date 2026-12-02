@@ -422,11 +422,17 @@ class GPT(MoEMixin, nn.Module):
         self.ssmax_scale = nn.Parameter(torch.zeros(len(ATTN_LAYERS), self.num_heads))
         # Address-stable [ws_short, ws_short, ws_long] window cap buffer updated in-place across schedule stages.
         self.register_buffer("_ssmax_cap", torch.full((3,), 1e9, device=self.device), persistent=False)
+        self._ssmax_cap_ring = torch.empty((16, 3), dtype=torch.float32, pin_memory=True)
+        self._ssmax_cap_idx = 0
 
     def update_ssmax_window(self, ws_short_tok: int, ws_long_tok: int):
-        """Update SSMax window caps in-place (address-stable for sealed CUDA graphs)."""
-        ws_s, ws_l = float(ws_short_tok), float(ws_long_tok)
-        self._ssmax_cap.copy_(torch.tensor((ws_s, ws_s, ws_l), dtype=torch.float32))
+        """Update SSMax window caps in-place (address-stable for sealed CUDA graphs; async H2D via pinned ring)."""
+        slot = self._ssmax_cap_ring[self._ssmax_cap_idx]
+        self._ssmax_cap_idx = (self._ssmax_cap_idx + 1) & 15
+        slot[0] = float(ws_short_tok)
+        slot[1] = float(ws_short_tok)
+        slot[2] = float(ws_long_tok)
+        self._ssmax_cap.copy_(slot, non_blocking=True)
 
     def init_mudd(self, num_layers: int, model_dim: int):
         """
@@ -994,7 +1000,8 @@ class GPT(MoEMixin, nn.Module):
         """MoE: this rank's expert matrices, from the shard its optimizer just updated in place. The exact-scale
         predicate is the MLP's own counter, read before the step's quantize_mlp_fp8 bumps it."""
         with torch.no_grad():
-            self._quantize_moe(self._moe_lo, self._moe_hi, exact=self.mlp_quantize_calls < FP8_EXACT_SCALE_CALLS)
+            self._quantize_moe(self._moe_lo, self._moe_hi, exact=self.mlp_quantize_calls < FP8_EXACT_SCALE_CALLS,
+                               write_col=False)
 
     def rearm_fp8_bootstrap(self):
         """After the post-warmup weight reset: restart the exact-scale calls and drop the warmup's delayed amaxes.

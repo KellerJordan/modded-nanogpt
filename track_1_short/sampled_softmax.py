@@ -33,12 +33,19 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
+import triton
+import triton.language as tl
 from torch import Tensor
 
 from track_1_short.config import COPY_TOKEN_ID
-from track_1_short.perf.kernels.transpose import transpose_copy
 from track_1_short.perf.sampled_softmax_overlap import CandidateStaging, StagedCandidates
 from track_1_short.schedule import TrainingSchedule
+from track_1_short.stratified_softmax import (
+    CHUNK_ROWS,
+    WIDTH as STRATIFIED_WIDTH,
+    StratifiedBuilder,
+    stratified_counts,
+)
 
 # Candidate counts per stage index (TRAINING_STAGES order). A stage with several counts splits its steps
 # into equal parts, one count each. Stages not listed run the full softmax. Every count must be a
@@ -53,6 +60,22 @@ CANDIDATES_BY_STAGE = {
 ALL_CANDIDATE_COUNTS = tuple(sorted({p for counts in CANDIDATES_BY_STAGE.values() for p in counts}))
 # Coprime with the vocabulary, so k * stride mod V is a permutation (record #360).
 NEGATIVE_STRIDE = 20011
+
+
+@triton.jit
+def _gather_dual_fp8_kernel(SRC, CAND, ROWS, ROWS_T, P, D, src_stride_v,
+                            BLOCK_P: tl.constexpr, BLOCK_D: tl.constexpr):
+    """Fused gather + dual layout emission (PR #415, unnir): writes both (P, D) and (D, P) e4m3 views in one pass."""
+    pid_p = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_p = pid_p * BLOCK_P + tl.arange(0, BLOCK_P)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    mp = offs_p < P
+    md = offs_d < D
+    c = tl.load(CAND + offs_p, mask=mp, other=0).to(tl.int64)
+    tile = tl.load(SRC + c[:, None] * src_stride_v + offs_d[None, :], mask=mp[:, None] & md[None, :], other=0)
+    tl.store(ROWS + offs_p[:, None].to(tl.int64) * D + offs_d[None, :], tile, mask=mp[:, None] & md[None, :])
+    tl.store(ROWS_T + offs_d[:, None].to(tl.int64) * P + offs_p[None, :], tl.trans(tile), mask=md[:, None] & mp[None, :])
 
 
 def _stage_index(schedule: TrainingSchedule, step: int) -> int:
@@ -77,6 +100,38 @@ class SampledLoss:
     target_pos: Tensor  # (T_max,) int64: position in C of each token's target (first T rows are live)
     prefix_pos: Tensor  # (T_max,) int64: position in C of each token's prefix target, -1 if absent
     vocab_pos: Tensor   # (V,) int32: position in C of each class, -1 if not a candidate
+
+    @property
+    def width(self) -> int:
+        return self.rows.shape[0]
+
+    def named_tensors(self):
+        return (
+            ("rows", self.rows),
+            ("rows_t", self.rows_t),
+            ("target_pos", self.target_pos),
+            ("prefix_pos", self.prefix_pos),
+            ("vocab_pos", self.vocab_pos),
+        )
+
+
+@dataclass(slots=True)
+class ChunkedSampledLoss:
+    """Chunked exact-first stratified candidate sets (2 x 24,576 rows at width P = 12,288)."""
+    slabs: tuple[Tensor, ...]  # (rows_0, rows_t_0, vocab_pos_0, rows_1, ...)
+    target_pos: Tensor         # (T_max,) int64
+    prefix_pos: Tensor         # (T_max,) int64
+    tail_meta: Tensor          # (chunks, 2) fp32: [num_exact, tail_w] per chunk
+    chunks: int
+    width: int
+
+    def named_tensors(self):
+        out = [("target_pos", self.target_pos), ("prefix_pos", self.prefix_pos), ("tail_meta", self.tail_meta)]
+        for k in range(self.chunks):
+            out.append((f"rows_{k}", self.slabs[3 * k]))
+            out.append((f"rows_t_{k}", self.slabs[3 * k + 1]))
+            out.append((f"vocab_pos_{k}", self.slabs[3 * k + 2]))
+        return tuple(out)
 
 
 class CandidateBuilder:
@@ -156,33 +211,56 @@ class SampledSoftmax:
         # (distributed.py requires the 8-GPU world that guarantees it).
         self.schedule = schedule
         self.rank, self.world_size = rank, world_size
-        self.counts = [candidate_count_at(schedule, s) for s in range(schedule.total_steps + 1)]
+        record_counts = [candidate_count_at(schedule, s) for s in range(schedule.total_steps + 1)]
+        self.counts = stratified_counts(record_counts)
+        self.stratified_steps = {s for s, (rc, c) in enumerate(zip(record_counts, self.counts)) if rc != c}
         p_values = sorted(set(self.counts) - {0})
         assert p_values
         max_p = max(p_values)
+        chunks = max_rows // CHUNK_ROWS
+        max_cand = max(max_p, chunks * STRATIFIED_WIDTH if self.stratified_steps else 0)
         self.builder = CandidateBuilder(vocab_size, max_p, max_rows)
-        self.staging = CandidateStaging(max_candidates=max_p, max_rows=max_rows, device=device)
+        self.stratified = StratifiedBuilder(vocab_size, max_rows, rank) if self.stratified_steps else None
+        self.staging = CandidateStaging(max_candidates=max_cand, max_rows=max_rows, device=device,
+                                        max_meta_chunks=max(4, chunks))
         self.prefix_table = None  # host copy of model.prefix_table, set once it is built
 
         # Device buffers, one identity for the process's life (the compiled graph reads them).
         # prefix_pos starts at -1, the kernel's no-op, for steps that upload no prefix positions.
-        self.candidates = torch.zeros(max_p, dtype=torch.int64, device=device)
+        self.candidates = torch.zeros(max_cand, dtype=torch.int64, device=device)
         target_pos = torch.zeros(max_rows, dtype=torch.int64, device=device)
         prefix_pos = torch.full((max_rows,), -1, dtype=torch.int64, device=device)
         vocab_pos = torch.empty(vocab_size, dtype=torch.int32, device=device)
         self.arange = torch.arange(max_p, dtype=torch.int32, device=device)
         # A (D, P) slice of a wider slab is not a valid _scaled_mm operand, so each P has its own pair.
         e4m3 = torch.float8_e4m3fn
-        self.loss_inputs = {
-            p: SampledLoss(rows=torch.zeros(p, model_dim, dtype=e4m3, device=device),
-                           rows_t=torch.zeros(model_dim, p, dtype=e4m3, device=device),
-                           target_pos=target_pos, prefix_pos=prefix_pos, vocab_pos=vocab_pos)
-            for p in p_values
-        }
+        self.loss_inputs = {}
+        for p in p_values:
+            if p == STRATIFIED_WIDTH and self.stratified_steps:
+                slabs = []
+                for _ in range(chunks):
+                    slabs.extend((
+                        torch.zeros(p, model_dim, dtype=e4m3, device=device),
+                        torch.zeros(model_dim, p, dtype=e4m3, device=device),
+                        torch.full((vocab_size,), -1, dtype=torch.int32, device=device),
+                    ))
+                tail_meta = torch.tensor([[float(p), 1.0]] * chunks, dtype=torch.float32, device=device)
+                self.loss_inputs[p] = ChunkedSampledLoss(
+                    slabs=tuple(slabs), target_pos=target_pos, prefix_pos=prefix_pos,
+                    tail_meta=tail_meta, chunks=chunks, width=p,
+                )
+            else:
+                self.loss_inputs[p] = SampledLoss(
+                    rows=torch.zeros(p, model_dim, dtype=e4m3, device=device),
+                    rows_t=torch.zeros(model_dim, p, dtype=e4m3, device=device),
+                    target_pos=target_pos, prefix_pos=prefix_pos, vocab_pos=vocab_pos,
+                )
         self.reset()
 
     def reset(self):
         self.builder.reset(self.rank, self.world_size)
+        if self.stratified is not None:
+            self.stratified.reset()
         self.staging.reset()
         self.uploaded: tuple[int, StagedCandidates] | None = None  # (step, slot) between upload and gather
 
@@ -201,9 +279,14 @@ class SampledSoftmax:
 
     def _stage(self, step: int, targets: np.ndarray) -> StagedCandidates:
         """Build step `step`'s candidate set on the host and copy it into a pinned slot."""
-        P = self.counts[step]
-        candidates, target_pos, prefix_pos = self.builder.build(P, targets, self.prefix_table)
-        return self.staging.fill_slot(candidates, target_pos, prefix_pos)
+        if step in self.stratified_steps:
+            staged = self.staging.fill_slot(*self.stratified.build(targets, self.prefix_table))
+        else:
+            candidates, target_pos, prefix_pos = self.builder.build(self.counts[step], targets, self.prefix_table)
+            staged = self.staging.fill_slot(candidates, target_pos, prefix_pos)
+        if self.stratified is not None:
+            self.stratified.observe(targets)
+        return staged
 
     def prefetch(self, step: int, targets_cpu: Tensor):
         """Start step `step`'s host build on the prep thread (joined by upload(step))."""
@@ -221,10 +304,11 @@ class SampledSoftmax:
         if staged is None:
             staged = self._stage(step, targets_cpu.numpy())
         inputs = self.loss_inputs[P]
-        self.staging.upload(staged, self.candidates, inputs.target_pos, inputs.prefix_pos)
+        tail_meta = inputs.tail_meta if isinstance(inputs, ChunkedSampledLoss) else None
+        self.staging.upload(staged, self.candidates, inputs.target_pos, inputs.prefix_pos, tail_meta)
         self.uploaded = (step, staged)
 
-    def gather(self, step: int, lm_head_f8_col: Tensor) -> SampledLoss | None:
+    def gather(self, step: int, lm_head_f8_col: Tensor) -> SampledLoss | ChunkedSampledLoss | None:
         """Step `step`'s candidate set with its lm_head rows gathered; None on full-softmax steps.
 
         Must run after the last lm_head fp8 refresh, so the gathered rows are the current weights.
@@ -237,18 +321,25 @@ class SampledSoftmax:
         assert uploaded_step == step, f"uploaded step {uploaded_step}, gathering step {step}"
         inputs = self.loss_inputs[P]
         self.staging.wait_uploaded(staged)
-        self._gather_rows(lm_head_f8_col, P, inputs)
+        if isinstance(inputs, ChunkedSampledLoss):
+            for k in range(inputs.chunks):
+                rows, rows_t, vocab_pos = inputs.slabs[3 * k:3 * k + 3]
+                self._gather_rows(lm_head_f8_col, self.candidates[k * P:(k + 1) * P], rows, rows_t, vocab_pos)
+        else:
+            self._gather_rows(lm_head_f8_col, self.candidates[:P], inputs.rows, inputs.rows_t, inputs.vocab_pos)
         return inputs
 
     def mark_readers_done(self):
         self.staging.mark_readers_done()
 
-    def _gather_rows(self, lm_head_f8_col: Tensor, P: int, inputs: SampledLoss):
-        """Copy the candidates' rows out of the fp8 lm_head cache and rebuild C's inverse map."""
-        cand = self.candidates[:P]
-        # The cache is (D, V) with strides (1, D), so its transpose is a contiguous (V, D) row table;
-        # the uint8 views move identical bytes.
-        torch.index_select(lm_head_f8_col.T.view(torch.uint8), 0, cand, out=inputs.rows.view(torch.uint8))
-        transpose_copy(inputs.rows.view(torch.uint8), inputs.rows_t.view(torch.uint8))
-        inputs.vocab_pos.fill_(-1)
-        inputs.vocab_pos.index_copy_(0, cand, self.arange[:P])
+    def _gather_rows(self, lm_head_f8_col: Tensor, cand: Tensor, rows: Tensor, rows_t: Tensor, vocab_pos: Tensor):
+        """Copy the candidates' rows out of the fp8 lm_head cache in both layouts and rebuild C's inverse map."""
+        P = cand.numel()
+        src = lm_head_f8_col.T.view(torch.uint8)
+        D = src.shape[1]
+        _gather_dual_fp8_kernel[(triton.cdiv(P, 128), triton.cdiv(D, 128))](
+            src, cand, rows.view(torch.uint8), rows_t.view(torch.uint8), P, D, src.stride(0),
+            BLOCK_P=128, BLOCK_D=128, num_warps=8, num_stages=2,
+        )
+        vocab_pos.fill_(-1)
+        vocab_pos.index_copy_(0, cand, self.arange[:P])

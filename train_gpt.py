@@ -278,6 +278,7 @@ def main():
            f"{sampled_head.MIN_ROWS} rows; negative part, <copy> and dX exact (PR #371/#382)", console=True)
     cplm.cplm_init(ALL_CANDIDATE_COUNTS)  # the CPLM CE kernels (full vocabulary + every candidate count): nvrtc, untimed
     assert set(cplm.CPLM_CE_KERNELS) == set(cplm.CPLM_LUT_KERNELS) == {CE_KERNEL_VOCAB_SIZE, *ALL_CANDIDATE_COUNTS}
+    assert cplm.check_stratified_cplm_lut_matches_torch(), "[kernels] stratified CPLM LUT CE kernel failed startup verification"
     # Untimed, a few milliseconds: the 256-entry-table CE kernels must reproduce the plain kernels byte for byte (losses
     # and e5m2 gradients), at the full width and at every sampled-softmax width.
     assert check_ce_lut_matches_plain(ce_fwd_bwd_lut_kernel, ce_fwd_bwd_kernel, CE_KERNEL_VOCAB_SIZE),         "[kernels] the LUT cross-entropy kernel differs from the plain one at the full vocabulary"
@@ -395,7 +396,8 @@ def main():
     # process while we train, and model.canon_mask stays all-zero == no masking until then, which
     # is what the intermediate validations run with. Only the buffer is allocated here; the build
     # is started below the clock, so its whole cost -- not just its use -- lands in the timed region.
-    canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=True, print0=print0)
+    canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=(env.rank == 0), print0=print0,
+                                                 broadcast_from_owner=True)
     # upload the mask after the last intermediate validation
     canon_upload_from = max((s for s in range(training_schedule.total_steps) if s % args.val_loss_every == 0),
                             default=0) if args.val_loss_every > 0 else 0
@@ -442,22 +444,17 @@ def main():
         if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
             # The deferred gathers land first: validation reads the banks and, at the last step, ships
             # into them.
+            ship_works = []
             if last_step:
                 val_batches = val_prefetch.batches()
                 # The final fp8 refresh is skipped, not moved off the clock: its one consumer is a
                 # training forward, and the run ends after this validation.
                 deferred_gathers.flush_final()
-                # On the clock (MoE): the experts' bf16 replica from the owners' shards, before its first full
-                # reader -- the decontraction norms of the ship below, then the validation.
-                training_manager.optimizer.land_bf16_replicas()
                 training_manager.apply_final_ws_ext()
-                # Both on the clock: the wait in case the build is somehow not done, and the upload
-                # because it is part of the mask's cost.
+                # Overlap sharded tail-average all-gathers with canonical mask broadcast and val n-gram pulls (PR #415).
+                ship_works = tail_averages.ship(async_gather=True)
                 canon_mask_builder.wait()
                 canon_mask_builder.collect(model.canon_mask)
-                # On the clock: evaluate (and keep) the tail-averaged weights, not the final iterate.
-                # The ship also gathers value_embeds whole.
-                tail_averages.ship()
             else:
                 deferred_gathers.flush()
                 training_manager.optimizer.land_bf16_replicas()  # MoE: the validation reads the bf16 experts
@@ -478,6 +475,10 @@ def main():
             val_pulls = ngram_table.eval_pulls([batch.ngram_ids for batch in val_batches])
             for pull in val_pulls:
                 ngram_table.land(pull)
+            for w in ship_works:
+                w.wait()
+            if last_step:
+                canon_mask_builder.wait_broadcast()
             # stop the clock
             torch.cuda.synchronize()
             training_time_ms += 1000 * (time.perf_counter() - t0)

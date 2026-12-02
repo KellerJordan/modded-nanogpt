@@ -458,7 +458,7 @@ class AnvilAndAdam:
                 **self.bank_scalars.scalars(i),
                 eff_lr=self.bank_scalars.eff_lr(i),
                 beta2=cfg.beta2,
-                split_baddbmm=chunk_shape[-2] > SPLIT_BADDBMM_MIN_ROWS,
+                split_baddbmm=chunk_shape[-2] >= SPLIT_BADDBMM_MIN_ROWS,
                 red_dim=-1 if chunk_shape[-2] >= chunk_shape[-1] else -2,
                 margin=MOE_ANVIL_MARGIN if cfg.label == "moe_bank" else FROBENIUS_MARGIN,
             )

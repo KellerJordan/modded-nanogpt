@@ -419,7 +419,7 @@ def prime_grouped_stage_cache(n_experts, topk=1, g3_k=None):
 # Dispatch: token rows -> expert segments padded to BLOCK_M, all on the device (no host sync), as a
 # stable counting sort in two launches.
 
-DISPATCH_BLOCK = 1024
+DISPATCH_BLOCK = 256
 
 
 def padded_rows(n_rows: int, n_experts: int) -> int:
@@ -498,6 +498,8 @@ def _moe_dispatch_impl(row_expert: torch.Tensor, n_experts: int):
     # The place kernel scans a [block, E_PAD] int32 one-hot through shared memory: keep it <= 64 KB
     # (1024 rows up to E_PAD = 16; E = 40 at 1024 rows asked 256 KB, over the H100's 227 KB).
     block = min(DISPATCH_BLOCK, max(BLOCK_M, 16384 // E_PAD))
+    while triton.cdiv(n, block) > 512:
+        block *= 2
     num_blocks = triton.cdiv(n, block)
     NB_PAD = max(2, triton.next_power_of_2(num_blocks))
     assert NB_PAD <= 512, "dispatch: too many row blocks for one program's view of block_counts"
@@ -595,7 +597,7 @@ def _grad_gather_quant_impl(grad, y_pad, src, gate, scale):
     f8_t = torch.empty((D, M), device=grad.device, dtype=E5M2)
     ds = torch.empty(M, device=grad.device, dtype=torch.float32)
     _grad_gather_quant_kernel[(M // GG_BLOCK_M,)](grad, y_pad, src, gate, f8, f8_t, ds, scale, n, M, D=D,
-                                                  BM=GG_BLOCK_M, BD=GG_BLOCK_D, num_warps=4)
+                                                  BM=GG_BLOCK_M, BD=GG_BLOCK_D, num_warps=8)
     return f8, f8_t, ds
 
 
@@ -632,7 +634,7 @@ def _dx_combine_impl(dx_pad, dest, dlogits, router_w):
     assert dest.shape == (n,), (dest.shape, n)
     out = torch.empty((n, D), device=dx_pad.device, dtype=torch.bfloat16)
     _dx_combine_kernel[(triton.cdiv(n, DX_BLOCK_M), D // DX_BLOCK_D)](
-        dx_pad, dest, dlogits, router_w, out, n, D=D, E=E, BM=DX_BLOCK_M, BD=DX_BLOCK_D, num_warps=4)
+        dx_pad, dest, dlogits, router_w, out, n, D=D, E=E, BM=DX_BLOCK_M, BD=DX_BLOCK_D, num_warps=8)
     return out
 
 

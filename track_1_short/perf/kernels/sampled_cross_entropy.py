@@ -101,6 +101,68 @@ def sampled_densify(src: torch.Tensor, pos: torch.Tensor, dst: torch.Tensor) -> 
         src, pos, dst, *dst.shape, src.stride(0), dst.stride(0), BLOCK_R=32, BLOCK_V=256, num_warps=4, num_stages=3)
 
 
+@triton.jit
+def _densify_t_kernel(SRC, POS, DST, R, V, src_stride_p, dst_stride_r,
+                      BLOCK_R: tl.constexpr, BLOCK_V: tl.constexpr):
+    """Fused transpose + densify from [P, R] (fp32) directly to [R, V] (bf16):
+    DST[r, v] = bf16(SRC[pos[v], r]) if pos[v] >= 0 else 0.
+    Reads SRC coalesced along R and writes DST coalesced along V, eliminating both the [R, P]
+    intermediate buffer and transpose_copy on every sampled step."""
+    offs_v = tl.program_id(0) * BLOCK_V + tl.arange(0, BLOCK_V)
+    offs_r = tl.program_id(1) * BLOCK_R + tl.arange(0, BLOCK_R)
+    m_v, m_r = offs_v < V, offs_r < R
+    pos = tl.load(POS + offs_v, mask=m_v, other=-1)
+    keep = pos >= 0
+    p = tl.where(keep, pos, 0).to(tl.int64)
+    src = tl.load(SRC + p[:, None] * src_stride_p + offs_r[None, :].to(tl.int64),
+                  mask=keep[:, None] & m_r[None, :], other=0.0)
+    val = tl.trans(src.to(DST.dtype.element_ty))
+    tl.store(DST + offs_r[:, None].to(tl.int64) * dst_stride_r + offs_v[None, :].to(tl.int64),
+             val, mask=m_r[:, None] & m_v[None, :])
+
+
+@torch.library.custom_op("nanogpt::sampled_densify_t", mutates_args={"dst"})
+def sampled_densify_t(src_t: torch.Tensor, pos: torch.Tensor, dst: torch.Tensor) -> None:
+    _densify_t_kernel[(triton.cdiv(dst.shape[1], 128), triton.cdiv(dst.shape[0], 64))](
+        src_t, pos, dst, *dst.shape, src_t.stride(0), dst.stride(0),
+        BLOCK_R=64, BLOCK_V=128, num_warps=8, num_stages=3,
+    )
+
+
+@triton.jit
+def _densify2_kernel(SRC0, POS0, SRC1, POS1, DST, R, V,
+                     s0_r, s1_r, dst_r, BLOCK_R: tl.constexpr, BLOCK_V: tl.constexpr):
+    """Fused 2-chunk densify + add directly into [R, V] (bf16)."""
+    offs_v = tl.program_id(0) * BLOCK_V + tl.arange(0, BLOCK_V)
+    offs_r = tl.program_id(1) * BLOCK_R + tl.arange(0, BLOCK_R)
+    m_v, m_r = offs_v < V, offs_r < R
+    r64 = offs_r[:, None].to(tl.int64)
+
+    p0 = tl.load(POS0 + offs_v, mask=m_v, other=-1)
+    k0 = p0 >= 0
+    acc = tl.load(SRC0 + r64 * s0_r + tl.where(k0, p0, 0).to(tl.int64)[None, :],
+                  mask=m_r[:, None] & k0[None, :], other=0.0).to(tl.float32)
+
+    p1 = tl.load(POS1 + offs_v, mask=m_v, other=-1)
+    k1 = p1 >= 0
+    acc += tl.load(SRC1 + r64 * s1_r + tl.where(k1, p1, 0).to(tl.int64)[None, :],
+                   mask=m_r[:, None] & k1[None, :], other=0.0).to(tl.float32)
+
+    tl.store(DST + r64 * dst_r + offs_v[None, :].to(tl.int64), acc.to(DST.dtype.element_ty),
+             mask=m_r[:, None] & m_v[None, :])
+
+
+@torch.library.custom_op("nanogpt::sampled_densify2", mutates_args={"dst"})
+def sampled_densify2(src0: torch.Tensor, pos0: torch.Tensor,
+                     src1: torch.Tensor, pos1: torch.Tensor,
+                     dst: torch.Tensor) -> None:
+    _densify2_kernel[(triton.cdiv(dst.shape[1], 128), triton.cdiv(dst.shape[0], 64))](
+        src0, pos0, src1, pos1, dst, *dst.shape,
+        src0.stride(0), src1.stride(0), dst.stride(0),
+        BLOCK_R=64, BLOCK_V=128, num_warps=8, num_stages=3,
+    )
+
+
 class SampledSoftcappedCrossEntropy(torch.autograd.Function):
     """FusedSoftcappedCrossEntropy over a candidate set of P classes.
 

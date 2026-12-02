@@ -100,7 +100,7 @@ class MoEMixin:
     # (build_moe_cols). Exact scales for the first FP8_EXACT_SCALE_CALLS calls by the MLP's own host counter, read before
     # the step's quantize_mlp_fp8 bumps it, so the experts and the dense MLP agree on the predicate.
 
-    def _quantize_moe(self, lo: int, hi: int, exact: bool):
+    def _quantize_moe(self, lo: int, hi: int, exact: bool, write_col: bool = True):
         bank = self.moe_bank.data[lo:hi]
         if exact:   # max |w| as max(amax, -amin): no |w| temporary
             flat = bank.reshape(hi - lo, -1)
@@ -108,12 +108,12 @@ class MoEMixin:
             self._moe_scales[lo:hi] = (amax.clamp(min=1e-12) / torch.finfo(torch.float8_e4m3fn).max).float()
         quantize_mlp_weights_dual(bank, self._moe_scales[lo:hi], self._moe_partial_amax[lo:hi],
                                   row=self._moe_f8_row[lo:hi], col_t=self._moe_f8_col[lo:hi].transpose(1, 2),
-                                  update_scales=not exact)
+                                  update_scales=not exact, write_col=write_col)
 
     def quantize_moe_full(self):
         """The whole bank, exact scales: at init and after the post-warmup reset (every rank has the full bf16 bank)."""
         with torch.no_grad():
-            self._quantize_moe(0, self._moe_scales.numel(), exact=True)
+            self._quantize_moe(0, self._moe_scales.numel(), exact=True, write_col=True)
 
     def gather_moe_f8(self):
         """Async all-gather of the owners' e4m3 rows (as uint8) and scales, in place: [(label, future)]."""

@@ -275,13 +275,19 @@ class NgramTable:
         dist.all_to_all_single(recv_t, send_t)
         recv = recv_t.numpy().T
         pulls = []
+        works = []
         for b, want in enumerate(wants):
             assert want.shape[0] <= self.cache.shape[0], f"{want.shape[0]} rows overflow ngram_cache"
             pull = RowPull(want=want.to(torch.int32), lo=int(cuts[b, self.rank]), hi=int(cuts[b, self.rank + 1]),
                            send_counts=send[b].tolist(), recv_counts=recv[b].tolist())
             pull.peer_want = pull.peer_rows()
-            pull.asked = all_to_all_rows(pull.peer_want, pull.send_counts, pull.recv_counts)
+            asked, work = all_to_all_rows(pull.peer_want, pull.send_counts, pull.recv_counts,
+                                          async_op=True, group=self.group)
+            pull.asked = asked
             pulls.append(pull)
+            works.append(work)
+        for work in works:
+            work.wait()
         return pulls
 
     def load_eval_batch(self, row_ids: Tensor) -> Tensor:

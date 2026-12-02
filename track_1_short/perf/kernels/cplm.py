@@ -47,7 +47,12 @@ from track_1_short.perf.kernels.cross_entropy import (
     _ce_logit_gemm,
     _ce_lut_minb,
 )
-from track_1_short.perf.kernels.sampled_cross_entropy import sampled_densify
+from track_1_short.perf.kernels.sampled_cross_entropy import sampled_densify, sampled_densify2
+from track_1_short.sampled_softmax import ChunkedSampledLoss
+from track_1_short.stratified_softmax import WIDTH as STRATIFIED_WIDTH
+
+STRATIFIED_CE_LUT_SMEM = (3 * 256 * 32 + 256) * 4
+STRATIFIED_CPLM_LUT_KERNEL = None
 
 COPY_BLOCK = 2048      # training copy band: one to two blocks (queries of block b see key blocks b-1 and b)
 
@@ -170,9 +175,13 @@ def _copy_bwd_dk_kernel(Q, K, DOC, TOK, TGT, DEND, LSE, GP, DROW, DK, N, L, LB, 
     tl.store(DK + offs_n[:, None] * D + offs_d[None, :], (dk * scale).to(DK.dtype.element_ty))
 
 
-def _copy_tiles(D):
-    """BM, BN, num_warps, num_stages of the copy kernels."""
-    return (64, 64, 4, 3) if D <= 128 else (64, 32, 8, 2)
+def _copy_tiles(D, L=2048, is_dk=False):
+    """BM, BN, num_warps, num_stages of the copy kernels (BN=128 ns=2 on fwd/dq, BN=64 ns=3 on dk)."""
+    if D > 128:
+        return (64, 32, 8, 2)
+    if (not is_dk) and (L % 128 == 0):
+        return (64, 128, 4, 2)
+    return (64, 64, 4, 3)
 
 
 @torch.library.custom_op("nanogpt::cplm_copy_fwd", mutates_args=())
@@ -181,7 +190,7 @@ def cplm_copy_fwd(q: Tensor, k: Tensor, s0: Tensor, doc: Tensor, tok: Tensor, tg
     """dend is read by the backward only; it rides through the op so setup_context can save it."""
     N, D = q.shape
     NK = tok.shape[0]  # tok, tgt: [NK, N] (see _copy_fwd_kernel)
-    BM, BN, nw, ns = _copy_tiles(D)
+    BM, BN, nw, ns = _copy_tiles(D, L, is_dk=False)
     assert N % L == 0 and L % BM == 0 and L % BN == 0 and D in (64, 128, 256) and 1 <= NK <= 4
     q, k, s0 = q.contiguous(), k.contiguous(), s0.contiguous()
     P = torch.empty((NK, N), dtype=torch.float32, device=q.device)
@@ -204,15 +213,16 @@ def cplm_copy_bwd(q: Tensor, k: Tensor, doc: Tensor, tok: Tensor, tgt: Tensor, d
                   LSE: Tensor, gP: Tensor, drow: Tensor, L: int, LB: int) -> tuple[Tensor, Tensor]:
     N, D = q.shape
     NK = tok.shape[0]
-    BM, BN, nw, ns = _copy_tiles(D)
+    BM_q, BN_q, nw_q, ns_q = _copy_tiles(D, L, is_dk=False)
+    BM_k, BN_k, nw_k, ns_k = _copy_tiles(D, L, is_dk=True)
     q, k, gP, drow = q.contiguous(), k.contiguous(), gP.contiguous(), drow.contiguous()
     doc, tok, tgt, dstart, dend = (t.contiguous() for t in (doc, tok, tgt, dstart, dend))
     dq = torch.empty((N, D), dtype=q.dtype if CPLM_BF16 else torch.float32, device=q.device)
     dk = torch.empty((N, D), dtype=k.dtype if CPLM_BF16 else torch.float32, device=k.device)
-    _copy_bwd_dq_kernel[(N // BM,)](q, k, doc, tok, tgt, dstart, LSE, gP, drow, dq, N, L, LB, D ** -0.5,
-                                    D=D, BM=BM, BN=BN, NK=NK, num_warps=nw, num_stages=ns)
-    _copy_bwd_dk_kernel[(N // BN,)](q, k, doc, tok, tgt, dend, LSE, gP, drow, dk, N, L, LB, D ** -0.5,
-                                    D=D, BM=BM, BN=BN, NK=NK, num_warps=nw, num_stages=ns)
+    _copy_bwd_dq_kernel[(N // BM_q,)](q, k, doc, tok, tgt, dstart, LSE, gP, drow, dq, N, L, LB, D ** -0.5,
+                                      D=D, BM=BM_q, BN=BN_q, NK=NK, num_warps=nw_q, num_stages=ns_q)
+    _copy_bwd_dk_kernel[(N // BN_k,)](q, k, doc, tok, tgt, dend, LSE, gP, drow, dk, N, L, LB, D ** -0.5,
+                                      D=D, BM=BM_k, BN=BN_k, NK=NK, num_warps=nw_k, num_stages=ns_k)
     return dq, dk
 
 
@@ -492,14 +502,170 @@ def _compile_lut(vocab: int):
     return k
 
 
+def stratified_cplm_lut_source():
+    """256-entry LUT CPLM CE kernel for exact-first stratified candidate sets (num_exact % 8 == 0)."""
+    s = cplm_lut_source()
+    s = _patch(s, "cplm_ce_fwd_bwd_lut_kernel(\n", "stratified_cplm_ce_fwd_bwd_lut_kernel(\n")
+    s = _patch(s, """    const int* __restrict__ copy_col_ptr)
+{
+  static_assert(BLOCK_SIZE == 256, "one table entry per thread");""", """    const int* __restrict__ copy_col_ptr,
+    const float* __restrict__ tail_meta_ptr)
+{
+  static_assert(BLOCK_SIZE == 256, "one table entry per thread");""")
+    s = _patch(s, """  const int copy_col = copy_col_ptr[0];
+""", """  const int copy_col = copy_col_ptr[0];
+  const int num_exact = (int)tail_meta_ptr[0];
+  const float tail_w = tail_meta_ptr[1];
+""")
+    s = _patch(s, """  float* lut_e = ce_smem;                                  // [256 bytes][32 replicas]  exp(A*s - A)
+  uint4* lut_g4 = (uint4*)(ce_smem + 256 * 32);            // [256 bytes][32 replicas]  gradient byte of this row (low byte of each word)
+  float* lut_sf = ce_smem + 2 * 256 * 32;                  // [256]  fp32 value of the fp16 sigmoid cache entry""", """  float* lut_e = ce_smem;                                  // [256 bytes][32 replicas]  exp(A*s - A)
+  uint4* lut_g4 = (uint4*)(ce_smem + 256 * 32);            // [256 bytes][32 replicas]  exact gradient byte
+  uint4* lut_gt4 = (uint4*)(ce_smem + 2 * 256 * 32);       // [256 bytes][32 replicas]  tail gradient byte
+  float* lut_sf = ce_smem + 3 * 256 * 32;                  // [256]  fp32 value of the fp16 sigmoid cache entry""")
+    s = _patch(s, """  const unsigned char* lut_g_lane = (const unsigned char*)lut_g4 + lane * 4;
+""", """  const unsigned char* lut_g_lane = (const unsigned char*)lut_g4 + lane * 4;
+  const unsigned char* lut_gt_lane = (const unsigned char*)lut_gt4 + lane * 4;
+""")
+    s = _patch(s, """    // pass 1: sum of exp(A*s - A) over the row, same per-thread order as the original (i outer, k inner)
+    float thread_sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < NUM_LOADS; i++) {
+      int idx = i * BLOCK_SIZE * VEC_WIDTH + tid * VEC_WIDTH;
+      if (i < NUM_FULL_LOADS || idx < VOCAB_SIZE) {
+        unsigned int w[2] = {rv[i].x, rv[i].y};
+        #pragma unroll
+        for (int kk = 0; kk < VEC_WIDTH; kk++) {
+          unsigned int b = (w[kk >> 2] >> ((kk & 3) * 8)) & 0xFFu;
+          thread_sum += lut_e[(b << 5) + lane];
+        }
+      }
+    }""", """    // pass 1: exact-first weighted sum of exp(A*s - A) (each 8-byte load is 100% exact or 100% tail)
+    float thread_sum = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < NUM_LOADS; i++) {
+      int idx = i * BLOCK_SIZE * VEC_WIDTH + tid * VEC_WIDTH;
+      if (i < NUM_FULL_LOADS || idx < VOCAB_SIZE) {
+        unsigned int w[2] = {rv[i].x, rv[i].y};
+        float csum = 0.0f;
+        #pragma unroll
+        for (int kk = 0; kk < VEC_WIDTH; kk++) {
+          unsigned int b = (w[kk >> 2] >> ((kk & 3) * 8)) & 0xFFu;
+          csum += lut_e[(b << 5) + lane];
+        }
+        thread_sum += (idx < num_exact) ? csum : (csum * tail_w);
+      }
+    }""")
+    s = _patch(s, """      unsigned int gb = (unsigned int)f32x2_to_fp8_e5m2x2(gx, 0.0f) & 0xFFu;
+      uint4 v4 = make_uint4(gb, gb, gb, gb);
+      #pragma unroll
+      for (int q = 0; q < 8; q++) lut_g4[tid * 8 + ((q + lane) & 7)] = v4;""", """      unsigned int gb = (unsigned int)f32x2_to_fp8_e5m2x2(gx, 0.0f) & 0xFFu;
+      uint4 v4 = make_uint4(gb, gb, gb, gb);
+      unsigned int gbt = (unsigned int)f32x2_to_fp8_e5m2x2(gx * tail_w, 0.0f) & 0xFFu;
+      uint4 vt4 = make_uint4(gbt, gbt, gbt, gbt);
+      #pragma unroll
+      for (int q = 0; q < 8; q++) {
+        lut_g4[tid * 8 + ((q + lane) & 7)] = v4;
+        lut_gt4[tid * 8 + ((q + lane) & 7)] = vt4;
+      }""")
+    s = _patch(s, """        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+          unsigned int g0 = lut_g_lane[((w[h]      ) & 0xFFu) << 7];
+          unsigned int g1 = lut_g_lane[((w[h] >>  8) & 0xFFu) << 7];
+          unsigned int g2 = lut_g_lane[((w[h] >> 16) & 0xFFu) << 7];
+          unsigned int g3 = lut_g_lane[((w[h] >> 24)        ) << 7];
+          o[h] = g0 | (g1 << 8) | (g2 << 16) | (g3 << 24);
+        }""", """        const unsigned char* gl = (idx < num_exact) ? lut_g_lane : lut_gt_lane;
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+          unsigned int g0 = gl[((w[h]      ) & 0xFFu) << 7];
+          unsigned int g1 = gl[((w[h] >>  8) & 0xFFu) << 7];
+          unsigned int g2 = gl[((w[h] >> 16) & 0xFFu) << 7];
+          unsigned int g3 = gl[((w[h] >> 24)        ) << 7];
+          o[h] = g0 | (g1 << 8) | (g2 << 16) | (g3 << 24);
+        }""")
+    return s
+
+
+def _compile_stratified_lut(vocab: int):
+    _pre = CE_KERNEL_SOURCE.split('extern "C"')[0]
+    src = (f"\n#define CE_MINB 2\nconstexpr int VOCAB_SIZE = {vocab};\n"
+           f"constexpr int BLOCK_SIZE = {CE_KERNEL_BLOCK_SIZE};\n" + _pre + stratified_cplm_lut_source())
+    k = torch.cuda._compile_kernel(src, "stratified_cplm_ce_fwd_bwd_lut_kernel", compute_capability="90",
+                                   cuda_include_dirs=CUDA_INCLUDE_DIRS, nvcc_options=["-lineinfo", "--use_fast_math"])
+    k.set_shared_memory_config(STRATIFIED_CE_LUT_SMEM)
+    return k
+
+
+def check_stratified_cplm_lut_matches_torch(n_rows: int = 64) -> bool:
+    """Startup self-test (untimed): verify stratified 256-entry LUT kernel against fp32 analytical formula."""
+    if STRATIFIED_CPLM_LUT_KERNEL is None:
+        return False
+    dev = torch.cuda.current_device()
+    P = STRATIFIED_WIDTH
+    num_exact = 6144
+    tail_w = float((CE_KERNEL_VOCAB_SIZE - num_exact) / (P - num_exact))
+    g_rng = torch.Generator(device=dev).manual_seed(777)
+    logits_f8 = (torch.randn((n_rows, P), device=dev, generator=g_rng) * 2.0).to(torch.float8_e4m3fn)
+    targets = torch.randint(0, num_exact - 1, (n_rows,), device=dev, generator=g_rng, dtype=torch.int64)
+    prefix = torch.full((n_rows,), -1, device=dev, dtype=torch.int64)
+    mtp = torch.tensor([1.0], device=dev, dtype=torch.float32)
+    pw = torch.tensor([0.0], device=dev, dtype=torch.float32)
+    pc = torch.rand(n_rows, device=dev, generator=g_rng) * 0.2
+    as_ = torch.rand(n_rows, device=dev, generator=g_rng) * 0.5
+    copy_col = torch.tensor([num_exact - 1], device=dev, dtype=torch.int32)
+    tail_meta = torch.tensor([float(num_exact), tail_w], device=dev, dtype=torch.float32)
+    grad_s = (0.75 / 8.0) / 448.0
+    lw, dpcw, dasw = (torch.zeros(n_rows, device=dev) for _ in range(3))
+    gw = torch.zeros((n_rows, P), dtype=torch.float8_e5m2, device=dev)
+    STRATIFIED_CPLM_LUT_KERNEL(
+        (n_rows // CE_LUT_ROWS, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1),
+        (logits_f8.view(torch.uint8), targets, mtp, prefix, pw, lw, gw, n_rows, 1,
+         SOFTCAP_A, SOFTCAP_B, SOFTCAP_C, grad_s, pc, as_, dpcw, dasw, copy_col, tail_meta),
+        shared_mem=STRATIFIED_CE_LUT_SMEM,
+    )
+    torch.cuda.synchronize(dev)
+
+    sig_u = torch.sigmoid((logits_f8.float() + SOFTCAP_B) / SOFTCAP_C).half().float()
+    z = SOFTCAP_A * sig_u
+    w_col = torch.ones(P, device=dev, dtype=torch.float32)
+    w_col[num_exact:] = tail_w
+    lse = torch.logsumexp(z + torch.log(w_col)[None, :], dim=-1)
+    pl = torch.exp(z.gather(1, targets[:, None])[:, 0] - lse)
+    al = torch.exp(z[:, num_exact - 1] - lse)
+    r = 1.0 / (1.0 - al).clamp_min(1e-6)
+    pmix = pl * (1.0 + al * as_ * r) + al * pc
+    inv = 1.0 / (pmix + 1e-9)
+    ref_loss = -torch.log(pmix + 1e-9)
+    ref_dpc = -al * inv
+    ref_das = -pl * al * r * inv
+    g_t = -pl * (1.0 + al * as_ * r) * inv
+    g_c = -al * (pl * as_ * r * r + pc) * inv
+    g_lse = -(g_t + g_c)
+    p_w = torch.exp(z - lse[:, None]) * w_col[None, :]
+    grad_z = g_lse[:, None] * p_w
+    grad_z.scatter_add_(1, targets[:, None], g_t[:, None])
+    grad_z[:, num_exact - 1] += g_c
+    ref_gx = (SOFTCAP_A / SOFTCAP_C) * (1.0 / grad_s) * grad_z * sig_u * (1.0 - sig_u)
+
+    loss_err = float((lw - ref_loss).abs().max().item())
+    dpc_err = float((dpcw - ref_dpc).abs().max().item())
+    das_err = float((dasw - ref_das).abs().max().item())
+    grad_cos = float(torch.nn.functional.cosine_similarity(gw.float().flatten(), ref_gx.flatten(), dim=0).item())
+    return bool((loss_err < 3e-3) and (dpc_err < 3e-3) and (das_err < 3e-3) and (grad_cos > 0.99))
+
+
 def cplm_init(p_values):
     """Compile the CPLM CE kernels for the full vocabulary and for every sampled-softmax candidate count. Called ONCE
     from main() BEFORE torch.compile (nvrtc is untimed)."""
+    global STRATIFIED_CPLM_LUT_KERNEL
     for v in (CE_KERNEL_VOCAB_SIZE, *p_values):
         if v not in CPLM_CE_KERNELS:
             CPLM_CE_KERNELS[v] = _compile(v)
         if v not in CPLM_LUT_KERNELS:
             CPLM_LUT_KERNELS[v] = _compile_lut(v)
+    if STRATIFIED_CPLM_LUT_KERNEL is None:
+        STRATIFIED_CPLM_LUT_KERNEL = _compile_stratified_lut(STRATIFIED_WIDTH)
 
 
 @torch.library.custom_op("nanogpt::cplm_ce_fwd_bwd", mutates_args={"losses", "grad_input", "d_pc", "d_as"})
@@ -518,6 +684,20 @@ def cplm_ce_fwd_bwd(
         CPLM_LUT_KERNELS[V]((n_rows // CE_LUT_ROWS, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1), args, shared_mem=CE_LUT_SMEM)
         return
     CPLM_CE_KERNELS[V]((n_rows, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1), args, shared_mem=V * 2)
+
+
+@torch.library.custom_op("nanogpt::stratified_cplm_ce_fwd_bwd_lut", mutates_args={"losses", "grad_input", "d_pc", "d_as"})
+def stratified_cplm_ce_fwd_bwd_lut(
+    logits: Tensor, targets: Tensor, mtp_weights: Tensor, prefix_targets: Tensor, prefix_weight: Tensor,
+    p_copy: Tensor, a_sink: Tensor, copy_col: Tensor, tail_meta: Tensor,
+    losses: Tensor, grad_input: Tensor, d_pc: Tensor, d_as: Tensor,
+    n_rows: int, n_predict: int, A: float, B: float, C: float, grad_s: float,
+) -> None:
+    assert n_rows % CE_LUT_ROWS == 0
+    args = (logits, targets, mtp_weights, prefix_targets, prefix_weight, losses, grad_input,
+            n_rows, n_predict, A, B, C, grad_s, p_copy, a_sink, d_pc, d_as, copy_col, tail_meta)
+    STRATIFIED_CPLM_LUT_KERNEL((n_rows // CE_LUT_ROWS, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1), args,
+                               shared_mem=STRATIFIED_CE_LUT_SMEM)
 
 
 def _run(logits, targets, mtp_weights, prefix_targets, prefix_weight, p_copy, a_sink, copy_col, grad_s):
@@ -543,20 +723,22 @@ class FusedCPLMCrossEntropy(torch.autograd.Function):
         losses, grad_input, d_pc, d_as = _run(logits, targets, mtp_weights, prefix_targets, prefix_weight, p_copy,
                                               a_sink, copy_col, grad_s)
         # The backward's mat2 needs w_f8.T column-major, so it takes the ROW-major cache.
+        pw_c = prefix_weight.reshape(1).to(torch.float32).contiguous()
         ctx.save_for_backward(x_f8, w_f8_row, grad_input, d_pc, d_as,
                               copy_col.to(torch.int32).contiguous(),
-                              targets.contiguous(), prefix_targets.contiguous())
+                              targets.contiguous(), prefix_targets.contiguous(), pw_c)
         ctx.scales = (x_s, w_s, grad_s)
         ctx.n_predict = mtp_weights.shape[0]
         return losses
 
     @staticmethod
     def backward(ctx, grad_output):
-        x_f8, w_f8_row, grad_input, d_pc, d_as, copy_col, targets, prefix_targets = ctx.saved_tensors
+        x_f8, w_f8_row, grad_input, d_pc, d_as, copy_col, targets, prefix_targets, pw_c = ctx.saved_tensors
         if grad_input.shape[0] >= sampled_head.MIN_ROWS:
             # Stage 3 Taper full-vocab sampled dW (positive part 1 row in GROUP, negative part & <copy> exact; dX exact).
             grad_x, grad_w = sampled_head.ce_backward(
-                grad_input, w_f8_row, x_f8, *ctx.scales, ctx.n_predict, copy_col, targets, prefix_targets)
+                grad_input, w_f8_row, x_f8, *ctx.scales, ctx.n_predict, copy_col, targets, prefix_targets,
+                prefix_weight=pw_c)
         else:
             grad_x, grad_w = _ce_backward_gemms(grad_input, w_f8_row, x_f8, *ctx.scales)
         # The logit gradients assume d(loss.sum())/d(loss_i) = 1 (folded in by the forward); the copy branch uses
@@ -577,26 +759,94 @@ class SampledCPLMCrossEntropy(torch.autograd.Function):
         logits = _ce_logit_gemm(x_f8, rows.T, x_s, w_s)   # rows.T is column-major
         losses, grad_input, d_pc, d_as = _run(logits, target_pos, mtp_weights, prefix_pos, prefix_weight, p_copy,
                                               a_sink, copy_col, grad_s)
-        ctx.save_for_backward(x_f8, rows_t, grad_input, vocab_pos, d_pc, d_as, copy_col, target_pos, prefix_pos)
+        pw_c = prefix_weight.reshape(1).to(torch.float32).contiguous()
+        ctx.save_for_backward(x_f8, rows_t, grad_input, vocab_pos, d_pc, d_as, copy_col, target_pos, prefix_pos, pw_c)
         ctx.scales = (x_s, w_s, grad_s)
         ctx.n_predict = mtp_weights.shape[0]
         return losses
 
     @staticmethod
     def backward(ctx, grad_output):
-        x_f8, rows_t, grad_input, vocab_pos, d_pc, d_as, copy_col, target_pos, prefix_pos = ctx.saved_tensors
+        x_f8, rows_t, grad_input, vocab_pos, d_pc, d_as, copy_col, target_pos, prefix_pos, pw_c = ctx.saved_tensors
         if grad_input.shape[0] >= sampled_head.MIN_ROWS:
-            # sampled dW (positive part 1 row in GROUP, negative part and <copy> exact); dX exact
-            grad_x, grad_w_c = sampled_head.ce_backward(grad_input, rows_t, x_f8, *ctx.scales, ctx.n_predict, copy_col,
-                                                        target_pos, prefix_pos)
+            # Fused sampled dW + transpose + densify directly into [D, V_full] bf16
+            grad_x, grad_w = sampled_head.ce_backward(
+                grad_input, rows_t, x_f8, *ctx.scales, ctx.n_predict, copy_col,
+                target_pos, prefix_pos, prefix_weight=pw_c, vocab_pos=vocab_pos)
         else:
             grad_x, grad_w_c = _ce_backward_gemms(grad_input, rows_t, x_f8, *ctx.scales)
-        # Freshly allocated (AccumulateGrad may adopt it as .grad) and never zeroed: densify writes every element.
-        grad_w = torch.empty((x_f8.shape[1], vocab_pos.numel()), dtype=grad_w_c.dtype, device=grad_w_c.device)
-        sampled_densify(grad_w_c.contiguous(), vocab_pos, grad_w)
+            grad_w = torch.empty((x_f8.shape[1], vocab_pos.numel()), dtype=grad_w_c.dtype, device=grad_w_c.device)
+            sampled_densify(grad_w_c.contiguous(), vocab_pos, grad_w)
         # One slot per forward input; grad_w lands on lm_head_weight.
         return (grad_x, None, None, None, None, grad_w, None, None, None, None, None, None,
                 d_pc * grad_output, d_as * grad_output, None)
+
+
+class StratifiedCPLMCrossEntropy(torch.autograd.Function):
+    """256-entry LUT Stratified Sampled Softmax + CPLM copy-sink mixture over 2 x 24,576 chunks at width P = 12,288,
+    with exact dense lm_head dW and fused 2-chunk densify (sampled_densify2)."""
+    @staticmethod
+    def forward(ctx, x, mtp_weights, target_pos, prefix_pos, prefix_weight, lm_head_weight, tail_meta,
+                x_s, w_s, grad_s, p_copy, a_sink, *slabs):
+        chunks = len(slabs) // 3
+        n_total = x.shape[0]
+        chunk_rows = n_total // chunks
+        P = slabs[0].shape[0]
+        x_f8 = x.div(x_s).to(torch.float8_e4m3fn)
+        mtp_c = mtp_weights.contiguous()
+        pw_c = prefix_weight.reshape(1).to(torch.float32).contiguous()
+        pc_c = p_copy.float().contiguous()
+        as_c = a_sink.float().contiguous()
+        tpos_c = target_pos.contiguous()
+        ppos_c = prefix_pos.contiguous()
+        losses = torch.empty(n_total, dtype=torch.float32, device=x.device)
+        d_pc_cat = torch.empty(n_total, dtype=torch.float32, device=x.device)
+        d_as_cat = torch.empty(n_total, dtype=torch.float32, device=x.device)
+        grad_inputs = []
+        for k in range(chunks):
+            r = slice(k * chunk_rows, (k + 1) * chunk_rows)
+            logits = _ce_logit_gemm(x_f8[r], slabs[3 * k].T, x_s, w_s)
+            vocab_pos_k = slabs[3 * k + 2]
+            copy_col_k = vocab_pos_k[COPY_TOKEN_ID:COPY_TOKEN_ID + 1].to(torch.int32).contiguous()
+            gi = torch.empty((chunk_rows, P), dtype=torch.float8_e5m2, device=logits.device)
+            stratified_cplm_ce_fwd_bwd_lut(
+                logits.contiguous(), tpos_c[r], mtp_c, ppos_c[r], pw_c,
+                pc_c[r], as_c[r], copy_col_k, tail_meta[k],
+                losses[r], gi, d_pc_cat[r], d_as_cat[r], chunk_rows, mtp_c.shape[0],
+                SOFTCAP_A, SOFTCAP_B, SOFTCAP_C, grad_s,
+            )
+            grad_inputs.append(gi)
+        ctx.save_for_backward(x_f8, d_pc_cat, d_as_cat, *grad_inputs, *slabs[1::3], *slabs[2::3])
+        ctx.scales = (x_s, w_s, grad_s)
+        ctx.chunks = chunks
+        return losses
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        chunks = ctx.chunks
+        x_f8, d_pc_cat, d_as_cat, *saved = ctx.saved_tensors
+        grad_inputs = saved[:chunks]
+        rows_t = saved[chunks:2 * chunks]
+        vocab_pos = saved[2 * chunks:3 * chunks]
+        chunk_rows = x_f8.shape[0] // chunks
+        grad_x, grad_ws = [], []
+        for k in range(chunks):
+            r = slice(k * chunk_rows, (k + 1) * chunk_rows)
+            gx_k, gw_k = _ce_backward_gemms(grad_inputs[k], rows_t[k], x_f8[r], *ctx.scales)
+            grad_x.append(gx_k)
+            grad_ws.append(gw_k.contiguous())
+        V = vocab_pos[0].numel()
+        grad_w = torch.empty((x_f8.shape[1], V), dtype=grad_ws[0].dtype, device=x_f8.device)
+        if chunks == 2:
+            sampled_densify2(grad_ws[0], vocab_pos[0], grad_ws[1], vocab_pos[1], grad_w)
+        else:
+            grad_w.zero_()
+            dense = torch.empty_like(grad_w)
+            for k in range(chunks):
+                sampled_densify(grad_ws[k], vocab_pos[k], dense)
+                grad_w.add_(dense)
+        return (torch.cat(grad_x), None, None, None, None, grad_w, None, None, None, None,
+                d_pc_cat * grad_output, d_as_cat * grad_output, *([None] * (3 * chunks)))
 
 
 # ---------------------------------------------------------------------------------------------
@@ -621,6 +871,12 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
     block = COPY_BLOCK if m.training else m.copy_eval_block
     p_copy, a_sink = copy_sink_probs(q, k, m.copy_k_sink, input_seq, target_seq, seqlens, block)
     if m.training:
+        if isinstance(sampled_loss, ChunkedSampledLoss):
+            n = target_seq.size(0)
+            return StratifiedCPLMCrossEntropy.apply(
+                xf, mtp_weights, sampled_loss.target_pos[:n], sampled_loss.prefix_pos[:n], prefix_weight,
+                m.lm_head.weight, sampled_loss.tail_meta,
+                m.lm_head.x_s, m.lm_head.w_s, m.lm_head.grad_s, p_copy, a_sink, *sampled_loss.slabs)
         if sampled_loss is not None:
             # <copy> is forced into the candidate set (CandidateBuilder.build); its position in C is vocab_pos[<copy>],
             # refilled by SampledSoftmax.gather

@@ -11,8 +11,32 @@ from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from kernels import get_kernel
 from torch import Tensor, nn
+
+
+@triton.jit
+def _yarn_build_rows_kernel(freq_ptr, f1_ptr, f2_ptr, lo, hi, D: tl.constexpr, PAIRED: tl.constexpr, BLOCK_R: tl.constexpr):
+    r = lo + tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+    mask = r < hi
+    d = tl.arange(0, D)
+    freq = tl.load(freq_ptr + d)
+    sign = tl.where((d & 1) == 1, -1.0, 1.0)
+    if not PAIRED:
+        theta = r[:, None].to(tl.float32) * freq[None, :]
+        tl.store(f1_ptr + r[:, None] * D + d[None, :], tl.cos(theta).to(tl.bfloat16), mask=mask[:, None])
+        tl.store(f2_ptr + r[:, None] * D + d[None, :], (tl.sin(theta) * sign[None, :]).to(tl.bfloat16), mask=mask[:, None])
+    else:
+        W = 2 * D
+        rf = r[:, None].to(tl.float32)
+        t1 = (2.0 * rf) * freq[None, :]
+        t2 = (2.0 * rf + 1.0) * freq[None, :]
+        tl.store(f1_ptr + r[:, None] * W + d[None, :], tl.cos(t1).to(tl.bfloat16), mask=mask[:, None])
+        tl.store(f1_ptr + r[:, None] * W + D + d[None, :], tl.cos(t2).to(tl.bfloat16), mask=mask[:, None])
+        tl.store(f2_ptr + r[:, None] * W + d[None, :], (tl.sin(t1) * sign[None, :]).to(tl.bfloat16), mask=mask[:, None])
+        tl.store(f2_ptr + r[:, None] * W + D + d[None, :], (tl.sin(t2) * sign[None, :]).to(tl.bfloat16), mask=mask[:, None])
 
 from track_1_short.exact_levers import FA3_NO_SELECT
 from track_1_short.perf.kernels.qkv_rope import PackedFP8QKV, qk_norm_rope_forward
@@ -155,20 +179,12 @@ class Yarn(nn.Module):
     def _build_rows(self, lo: int, hi: int):
         """Rows [lo, hi) from the current frequencies; rows [0, hi) are then current (lo is 0 or valid_rows)."""
         assert lo == 0 or lo == self.valid_rows
-        t = torch.arange(lo, hi, dtype=torch.float32, device=self.device)
-        # copy_ rounds fp32 -> bf16 exactly as .to(torch.bfloat16) does.
-        if not self.paired:
-            theta = torch.outer(t, self.angular_freq)
-            self.factor1[lo:hi].copy_(theta.cos())
-            self.factor2[lo:hi].copy_(theta.sin())
-        else:
-            t_even = 2 * t
-            t_odd = t_even + 1
-            theta1 = torch.outer(t_even, self.angular_freq)
-            theta2 = torch.outer(t_odd, self.angular_freq)
-            self.factor1[lo:hi].copy_(torch.cat((theta1.cos(), theta2.cos()), dim=-1))
-            self.factor2[lo:hi].copy_(torch.cat((theta1.sin(), theta2.sin()), dim=-1))
-        self.factor2[lo:hi, 1::2] *= -1
+        if hi > lo:
+            block_r = 64
+            _yarn_build_rows_kernel[(triton.cdiv(hi - lo, block_r),)](
+                self.angular_freq, self.factor1, self.factor2, lo, hi,
+                D=self.head_dim, PAIRED=self.paired, BLOCK_R=block_r, num_warps=4,
+            )
         self.valid_rows = hi
 
 @dataclass(slots=True)

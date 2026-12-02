@@ -324,6 +324,126 @@ def _qkv_norm_rope_pack_fp8_backward_kernel(
              mask=(offs_v[:, None] < v_dim) & token_mask[None, :])
 
 
+@triton.jit
+def _qkv_norm_rope_pack_fp8_backward_wide_kernel(
+    grad_q, grad_k, grad_v, qk, factor1, factor2,
+    grad_row, grad_transposed, grad_scale_ptr,
+    log_n_ptr, ssmax_s_ptr, grad_ssmax_s_ptr,
+    tokens: tl.constexpr,
+    num_blocks: tl.constexpr,
+    num_heads: tl.constexpr,
+    qk_dim: tl.constexpr,
+    rotary_dim: tl.constexpr,
+    v_dim: tl.constexpr,
+    qkv_dim: tl.constexpr,
+    stride_qkt: tl.constexpr,
+    stride_qkh: tl.constexpr,
+    factor_stride_t: tl.constexpr,
+    stride_grad_q_t: tl.constexpr,
+    stride_grad_q_h: tl.constexpr,
+    stride_grad_k_t: tl.constexpr,
+    stride_grad_k_h: tl.constexpr,
+    stride_grad_v_t: tl.constexpr,
+    stride_grad_v_h: tl.constexpr,
+    PAIRED: tl.constexpr,
+    KEY_OFFSET: tl.constexpr,
+    USE_SSMAX: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_QK: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Sequential Q -> K -> V backward for wide (qk_dim=128) heads: cuts live registers in half so
+    4 warps hit higher occupancy without local-memory spills (bit-identical fp8 outputs)."""
+    logical_head = tl.program_id(0)
+    pid_t = tl.program_id(1)
+    token = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    offs_d = tl.arange(0, BLOCK_QK)
+    token_mask = token < tokens
+    qk_mask = token_mask[:, None] & (offs_d[None, :] < qk_dim)
+
+    if PAIRED:
+        output_token = 2 * token + logical_head // (num_heads // 2)
+        output_head = logical_head % (num_heads // 2)
+        factor_offset = (logical_head % 2) * qk_dim
+    else:
+        output_token = token
+        output_head = logical_head
+        factor_offset = 0
+
+    factor_ptrs = token[:, None] * factor_stride_t + factor_offset + offs_d[None, :]
+    f1 = tl.load(factor1 + factor_ptrs, mask=qk_mask, other=0.0).to(tl.float32)
+    f2_flip = _flip_adjacent_pairs(
+        tl.load(factor2 + factor_ptrs, mask=qk_mask, other=0.0), BLOCK_T, BLOCK_QK
+    ).to(tl.float32)
+    scale = tl.load(grad_scale_ptr)
+
+    # --- Q ---
+    x0 = tl.load(qk + token[:, None] * stride_qkt + logical_head * stride_qkh + offs_d[None, :],
+                 mask=qk_mask, other=0.0).to(tl.float32)
+    g0 = tl.load(grad_q + output_token[:, None] * stride_grad_q_t + output_head * stride_grad_q_h + offs_d[None, :],
+                 mask=qk_mask, other=0.0)
+    g0_flip = _flip_adjacent_pairs(g0, BLOCK_T, BLOCK_QK).to(tl.float32)
+    g0_f = g0.to(tl.float32)
+    rstd0 = tl.rsqrt(tl.sum(x0 * x0, axis=1) / qk_dim + 1.1920928955078125e-7)
+    norm0 = x0 * rstd0[:, None]
+    gn0 = f1 * g0_f + f2_flip * g0_flip
+    if USE_SSMAX:
+        log_n = tl.load(log_n_ptr + token, mask=token_mask, other=0.0).to(tl.float32)
+        s_h = tl.load(ssmax_s_ptr + logical_head).to(tl.float32)
+        dot_unscaled = tl.sum(gn0 * norm0, axis=1)
+        corr0 = dot_unscaled / qk_dim
+        raw_tau = 1.0 + s_h * log_n
+        tau = tl.maximum(0.25, raw_tau)
+        d_tau = tl.where(token_mask & (raw_tau > 0.25), dot_unscaled, 0.0)
+        tl.store(grad_ssmax_s_ptr + logical_head * num_blocks + pid_t, tl.sum(d_tau * log_n, axis=0))
+        dx0 = (rstd0 * tau)[:, None] * (gn0 - norm0 * corr0[:, None])
+    else:
+        corr0 = tl.sum(gn0 * norm0, axis=1) / qk_dim
+        dx0 = rstd0[:, None] * (gn0 - norm0 * corr0[:, None])
+    q0 = (dx0.to(tl.bfloat16).to(tl.float32) / scale).to(tl.float8e4nv)
+    feat0 = logical_head * qk_dim + offs_d
+    tl.store(grad_row + token[:, None] * qkv_dim + feat0[None, :], q0, mask=qk_mask)
+    tl.store(grad_transposed + feat0[:, None] * tokens + token[None, :], tl.trans(q0),
+             mask=(offs_d[:, None] < qk_dim) & token_mask[None, :])
+
+    # --- K ---
+    x1 = tl.load(qk + token[:, None] * stride_qkt + (logical_head + num_heads) * stride_qkh + offs_d[None, :],
+                 mask=qk_mask, other=0.0).to(tl.float32)
+    g1 = tl.load(grad_k + output_token[:, None] * stride_grad_k_t + output_head * stride_grad_k_h + offs_d[None, :],
+                 mask=qk_mask, other=0.0)
+    g1_flip = _flip_adjacent_pairs(g1, BLOCK_T, BLOCK_QK).to(tl.float32)
+    g1_f = g1.to(tl.float32)
+    rstd1 = tl.rsqrt(tl.sum(x1 * x1, axis=1) / qk_dim + 1.1920928955078125e-7)
+    norm1 = x1 * rstd1[:, None]
+    gn1 = f1 * g1_f + f2_flip * g1_flip
+    if KEY_OFFSET:
+        next_tok = tl.minimum(token + 1, tokens - 1)
+        g_next = tl.load(
+            grad_k + next_tok[:, None] * stride_grad_k_t + output_head * stride_grad_k_h + offs_d[None, :],
+            mask=qk_mask & (token[:, None] < tokens - 1), other=0.0,
+        ).to(tl.float32)
+        stat_g = tl.where(token[:, None] == 0, g1_f + g_next, g_next)
+        gn1 = tl.where(offs_d[None, :] >= rotary_dim, stat_g, gn1)
+    corr1 = tl.sum(gn1 * norm1, axis=1) / qk_dim
+    dx1 = rstd1[:, None] * (gn1 - norm1 * corr1[:, None])
+    q1 = (dx1.to(tl.bfloat16).to(tl.float32) / scale).to(tl.float8e4nv)
+    feat1 = (logical_head + num_heads) * qk_dim + offs_d
+    tl.store(grad_row + token[:, None] * qkv_dim + feat1[None, :], q1, mask=qk_mask)
+    tl.store(grad_transposed + feat1[:, None] * tokens + token[None, :], tl.trans(q1),
+             mask=(offs_d[:, None] < qk_dim) & token_mask[None, :])
+
+    # --- V ---
+    offs_v = tl.arange(0, BLOCK_V)
+    v_mask = token_mask[:, None] & (offs_v[None, :] < v_dim)
+    gv = tl.load(grad_v + token[:, None] * stride_grad_v_t + logical_head * stride_grad_v_h + offs_v[None, :],
+                 mask=v_mask, other=0.0).to(tl.float32)
+    qv = (gv / scale).to(tl.float8e4nv)
+    v_feat = 2 * num_heads * qk_dim + logical_head * v_dim + offs_v
+    tl.store(grad_row + token[:, None] * qkv_dim + v_feat[None, :], qv, mask=v_mask)
+    tl.store(grad_transposed + v_feat[:, None] * tokens + token[None, :], tl.trans(qv),
+             mask=(offs_v[:, None] < v_dim) & token_mask[None, :])
+
+
 def _check_bwd_factors(factor1, factor2):
     """What the backward kernel covers: the pair swap is a 16-bit permutation of a contiguous-in-d factor row."""
     ok = (factor1.stride(1) == 1 and factor2.stride(1) == 1
@@ -391,7 +511,9 @@ class PackedFP8QKVFunction(torch.autograd.Function):
             if use_ssmax else torch.empty((1,), device=qk.device, dtype=torch.float32)
         )
         _check_bwd_factors(factor1, factor2)
-        _qkv_norm_rope_pack_fp8_backward_kernel[(num_heads, num_blocks)](
+        bwd_kernel = (_qkv_norm_rope_pack_fp8_backward_wide_kernel if qk_dim > 64
+                      else _qkv_norm_rope_pack_fp8_backward_kernel)
+        bwd_kernel[(num_heads, num_blocks)](
             grad_q, grad_k, grad_v, qk, factor1, factor2, grad_f8, grad_f8_t, grad_scale,
             log_n if use_ssmax else qk, ssmax_s if use_ssmax else qk, grad_ssmax_s_buf,
             tokens=tokens, num_blocks=num_blocks, num_heads=num_heads, qk_dim=qk_dim, rotary_dim=ctx.rotary_dim,
@@ -402,7 +524,7 @@ class PackedFP8QKVFunction(torch.autograd.Function):
             stride_grad_v_t=grad_v.stride(0), stride_grad_v_h=grad_v.stride(1),
             PAIRED=ctx.paired, KEY_OFFSET=ctx.key_offset, USE_SSMAX=use_ssmax, BLOCK_T=block_t,
             BLOCK_QK=triton.next_power_of_2(qk_dim), BLOCK_V=triton.next_power_of_2(v_dim),
-            num_warps=4 if qk_dim <= 64 else 8,
+            num_warps=4,
         )
         grad_ssmax_s = grad_ssmax_s_buf.sum(dim=1).to(ssmax_s.dtype) if use_ssmax else None
         grad_weight = _scaled_mm_bf16(grad_f8_t, x_f8_t.T, grad_scale, x_scale, False)

@@ -115,17 +115,18 @@ class TailAverages:
             scratch = torch.zeros(65536 if divisible else 65537, dtype=torch.float32, device=bufs[0].device)
             lerp_upcast_(scratch, scratch.bfloat16(), 0.5)
         if TAIL_OPT:
-            # Pre-warm ship() ATen kernels (norm, lerp, copy_, mul_, where) so CUDA lazy module loading
+            # Pre-warm ship() ATen kernels (norm, square/sum, lerp, copy_, mul_, where) so CUDA lazy module loading
             # does not land on the clock at the end of training.
             dev = bufs[0].device
             avg = torch.ones(16, dtype=torch.float32, device=dev)
             s_fp32 = torch.ones(16, dtype=torch.float32, device=dev)
             s_bf16 = torch.ones(16, dtype=torch.bfloat16, device=dev)
             norms = torch.stack([s_bf16.float().norm(), s_fp32.float().norm()])
-            _ = torch.where(norms > 0, norms / norms, torch.ones_like(norms)).tolist()
-            for shard in (s_bf16, s_fp32):
+            n2 = torch.stack([s_bf16.float().square().sum(), s_fp32.float().square().sum()]).sqrt()
+            ratios_w = torch.where(norms > 0, norms / n2, torch.ones_like(norms))
+            for i_s, shard in enumerate((s_bf16, s_fp32)):
                 shard.copy_(torch.lerp(shard.float(), avg, 0.5).to(shard.dtype))
-                shard.mul_(1.0)
+                shard.mul_(ratios_w[i_s])
 
     def _param(self, label: str):
         return self.optimizer._param_by_label[label]
@@ -155,9 +156,10 @@ class TailAverages:
                     lerp_upcast_(acc.bufs[label], shard, rate)
 
     @torch.no_grad()
-    def ship(self):
-        """Write the accumulators into the weights, gather the shards, and restore the norms."""
-        norms_before = torch.stack([self._param(l).data.float().norm() for l in DECONTRACTION_LABELS])
+    def ship(self, async_gather: bool = False):
+        """Write accumulators into each rank's 1/8 shard, restore norms on GPU via one sharded all_reduce
+        (PR #415, unnir), and launch all_gather_into_tensor asynchronously."""
+        n2_before = torch.stack([self._own_shard(l).float().square().sum() for l in DECONTRACTION_LABELS])
         shipped = []
         for acc in self.accumulators_in_ship_order():
             for label in acc.labels:
@@ -168,17 +170,25 @@ class TailAverages:
                 shard.copy_(avg.to(shard.dtype) if b is None else torch.lerp(shard.float(), avg, b).to(shard.dtype))
                 if label not in shipped:
                     shipped.append(label)
-        # Each rank wrote only its own shard: one gather per shipped weight reassembles it.
+        n2_after = torch.stack([self._own_shard(l).float().square().sum() for l in DECONTRACTION_LABELS])
+        n2_pair = torch.stack([n2_before, n2_after], dim=0)
+        dist.all_reduce(n2_pair, op=dist.ReduceOp.SUM)
+        norms_before = n2_pair[0].sqrt()
+        norms_after = n2_pair[1].sqrt()
+        ratios_t = torch.where(norms_after > 0, norms_before / norms_after, torch.ones_like(norms_after))
+        for idx, label in enumerate(DECONTRACTION_LABELS):
+            self._own_shard(label).mul_(ratios_t[idx])
+        gather_works = []
         for label in shipped:
             p = self._param(label)
             cfg = self.optimizer.param_cfgs[p]
             full = p.data.view(cfg.reshape) if cfg.optim == "anvil" else p.data
-            dist.all_gather_into_tensor(full, self._own_shard(label))
-        norms_after = torch.stack([self._param(l).data.float().norm() for l in DECONTRACTION_LABELS])
-        # Python-float ratios, so the product rounds to bf16 once, on the store.
-        ratios = torch.where(norms_after > 0, norms_before / norms_after, torch.ones_like(norms_after)).tolist()
-        for label, ratio in zip(DECONTRACTION_LABELS, ratios):
-            self._param(label).data.mul_(ratio)
+            gather_works.append(dist.all_gather_into_tensor(full, self._own_shard(label), async_op=True))
+        if async_gather:
+            return gather_works
+        for w in gather_works:
+            w.wait()
+        return []
 
     def accumulators_in_ship_order(self):
         """bank-blend last: on vo/mlp it lerps from the already-shipped tail average."""
