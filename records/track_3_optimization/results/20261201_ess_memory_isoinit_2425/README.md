@@ -12,6 +12,23 @@ Against #398 (2635) and #46 (2690) it is above 0.026.
 `python3 claim_stats.py` recomputes every number above from the logfiles and checks that each logfile embeds the
 submitted trainer byte for byte.
 
+## Correction (2026-12-02): row-gain radial gradient
+
+Thanks to Subrata for finding this. The row-gain step does **not** use the radial gradient at the pre-step weights, as
+described below. For the fp32 hidden weights, `p_before = p.float()` returns the same tensor as `p`, not a copy. So
+after the in-place step and the per-row rescale, `g_row` is evaluated at the post-step row:
+
+g_row_i = ⟨g_i, W_i − η·u_i⟩ / ‖W_i − η·u_i‖ instead of ⟨g_i, W_i⟩ / ‖W_i‖
+
+(u = the matrix update, η = its learning rate). Where ⟨g_i, W_i⟩ is small (e.g. q/k rows before QK-norm), the signal is
+dominated by −η⟨g_i, u_i⟩, i.e. by how well the step agrees with the gradient, and it can have the opposite sign from the
+documented rule (a deterministic example grows a row by 4% where the documented rule shrinks it by 4%). The same code
+is in PR #398's trainer.
+
+All logs and statistics in this folder are valid measurements of the submitted trainer as written; they do not
+measure the documented rule. A corrected version (`p_before = p.float().clone()`) is being re-tested under the same
+frozen 16-seed protocol, and its result will be added here.
+
 ## Change vs #408 v1 (which is #395 + row gains from #398)
 
 Three changes, each a few lines in the Optimizer / Init sections; nothing else differs.
