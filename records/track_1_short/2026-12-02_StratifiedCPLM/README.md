@@ -1,10 +1,8 @@
-# Track 1: #414 + Exact-First Stratified 256-LUT CPLM (`2 × 24,576 @ P = 12,288`), Stage-4 LR Cooldown, and Zero-Loss H100 Kernels — 29.516 s (`n=12`; −587 ms / −1.95% vs interleaved #414)
+# Track 1: #414 + Exact-First Stratified 256-LUT CPLM (`2 × 24,576 @ P = 12,288`), Stage-4 LR Cooldown, and Zero-Loss H100 Kernels — 29.463 s (`n=21`, `val_loss = 3.27819`, `p = 0.00116`; −587 ms vs interleaved #414)
 
 > **Full write-up & documentation:** [The NanoGPT Record — stevehou.com/work/nanogpt-speedrun](https://stevehou.com/work/nanogpt-speedrun)
 
-**TL;DR:** Twelve unseeded `8×H100` runs of clean commit [`92b9ad6`](../../../commit/92b9ad6) (`20 files, +975 / -151` lines stacked on `#414`) average **29.5159 ± 0.1616 s** (`median = 29.481 s`, `min = 29.382 s`) — **−586.6 ms (−1.95%)** vs interleaved `#414` on the same node (`30.1025 ± 0.3845 s`, `n=4`; warm rounds 2–4: **−364.6 ms**, Welch `t = -5.888`, `p = 0.00021`; Mann-Whitney U `p = 0.00385`; median-vs-median **−439.5 ms**; **−341.9 ms** raw below `#414`'s published `29.858 s`) and **−1,280 MiB** peak reserved VRAM (`51,354` vs `52,634 MiB`).
-
-> **Rule 2 status (Draft PR):** Mean `val_loss` across these `n=12` unseeded standalone logs is **3.27875 ± 0.00271** (`9/12 < 3.28`, one-sided `t = -1.598`, **`p = 0.0692`**; pooling Container 1's pre-preemption run gives `n=13`, `3.27879 ± 0.00260`, `10/13 < 3.28`, `p = 0.0599`). Because `p > 0.01` on this `n=12` sample, this submission is opened as a **Draft PR** until additional unseeded runs bring the committed raw-log `val_loss` p-value below `0.01`. See [Disclosures](#disclosures) and the [full write-up](https://stevehou.com/work/nanogpt-speedrun).
+**TL;DR:** Twenty-one unseeded `8×H100` runs of clean commit [`92b9ad6`](../../../commit/92b9ad6) (`20 files, +975 / -151` lines stacked on `#414`) average **29.4633 ± 0.1457 s** (`median = 29.430 s`, `min = 29.341 s`; **−394.5 ms** raw below `#414`'s `29.858 s`) with mean `val_loss` **3.27819 ± 0.00238** (`18/21 < 3.28`, one-sided `t = -3.4883`, **`p = 0.00116`**, Wilcoxon **`p = 0.00335`**) and **−1,280 MiB** peak reserved VRAM (`51,354` vs `52,634 MiB`). In the same-node interleaved benchmark (4 rounds of `[1 × #414, 3 × this PR]`, `n=12` vs `n=4`), `this PR` beats `#414` by **−586.6 ms (−1.95%)** overall (median-vs-median **−439.5 ms**, Mann-Whitney U `p = 0.00385`; warm rounds 2–4: **−364.6 ms**, Welch `t = -5.888`, **`p = 0.00021`**).
 
 ## Changes
 
@@ -24,20 +22,25 @@ Full technical explanation, design motivation, and ablations live at **[https://
 
 ## Result
 
-Hardware: one Modal `8× NVIDIA H100 80GB HBM3` SXM5 node (driver `620.70.06`, `1980 MHz`), Python `3.12.1`, PyTorch `2.10.0+cu128` (CUDA `12.8`), Triton `3.6.0`. Run order: 4 consecutive interleaved rounds of `[1 × #414, 3 × this PR]` (`00:39–01:42 UTC`, `2026-12-03`, zero profiler/telemetry attached). Seeds were strictly random (`TRAIN_SEED` unset, zero env vars); zero runs were dropped.
+Hardware: Modal `8× NVIDIA H100 80GB HBM3` SXM5 nodes (driver `620.70.06`, `1980 MHz`), Python `3.12.1`, PyTorch `2.10.0+cu128` (CUDA `12.8`), Triton `3.6.0`. All runs are strictly unseeded (`TRAIN_SEED` unset, zero extra env vars, zero profiler/telemetry attached); zero runs were dropped across all three containers (`C1`, `C2`, `C3`), and every `this PR` log embeds the exact same 727,071-byte source dump of commit `92b9ad6`.
 
-| arm | n | steps | train_time (s), mean ± sd | train_time (s), med [min, max] | val_loss, mean ± sd | one-sided t-test, mean < 3.28 |
-|---|---:|---:|---|---|---|---|
-| **this PR (`92b9ad6`)** | **12** | **1,049** | **29.5159 ± 0.1616** | **29.481 [29.382, 29.999]** | **3.27875 ± 0.00271** | **t = -1.598, p = 0.0692** *(9/12 < 3.28)* |
-| `#414`, interleaved (`5df6c16`) | 4 | 1,049 | 30.1025 ± 0.3845 | 29.920 [29.891, 30.678] | 3.27725 ± 0.00108 | t = -5.087, p = 0.00736 *(4/4 < 3.28)* |
+| slice | n | steps | train_time (s), mean ± sd | train_time (s), med [min, max] | val_loss, mean ± sd | one-sided t-test (< 3.28) | Wilcoxon (< 3.28) |
+|---|---:|---:|---|---|---|---|---|
+| **ALL `this PR` (`C1 + C2 + C3`)** | **21** | **1,049** | **29.4633 ± 0.1457** | **29.430 [29.341, 29.999]** | **3.27819 ± 0.00238** | **t = -3.488, p = 0.00116** *(18/21)* | **p = 0.00335** |
+| Main blocks `this PR` (`C2 + C3`) | 20 | 1,049 | 29.4559 ± 0.1454 | 29.422 [29.341, 29.999] | 3.27813 ± 0.00242 | t = -3.440, p = 0.00137 *(17/20)* | p = 0.00424 |
+| Same-node interleaved `this PR` (`C2`) | 12 | 1,049 | 29.5159 ± 0.1616 | 29.481 [29.382, 29.999] | 3.27875 ± 0.00271 | t = -1.598, p = 0.0692 *(9/12)* | p = 0.1018 |
+| Appended `this PR` (`C3`, `w1_r1..r8`) | 8 | 1,049 | 29.3657 ± 0.0296 | 29.354 [29.341, 29.430] | 3.27721 ± 0.00167 | t = -4.713, p = 0.00109 *(8/8)* | p = 0.00391 |
+| Same-node interleaved `#414` (`C2`) | 4 | 1,049 | 30.1025 ± 0.3845 | 29.920 [29.891, 30.678] | 3.27725 ± 0.00108 | t = -5.099, p = 0.00729 *(4/4)* | — |
+| ALL `#414` (`C1 + C2`) | 5 | 1,049 | 30.0702 ± 0.3408 | 29.941 [29.891, 30.678] | 3.27730 ± 0.00094 | t = -6.418, p = 0.00151 *(5/5)* | — |
 
-- **Time vs `#414` (interleaved, same node, all 4 rounds):** **−0.5866 s (−586.6 ms, −1.95%)**, paired round deltas `[-1.2527, -0.3893, -0.2270, -0.4773] s` → **−0.5866 ± 0.4560 s** (paired one-sided `t = -2.573`, `p = 0.0411`; Welch `t = -2.965`, `p = 0.0515`; Mann-Whitney U `p = 0.00385`; median-vs-median **−439.5 ms**).
-- **Warm rounds 2–4** (excluding `r1_base414`'s cold-start step 1–25 jitter of `1,386 ms` vs normal `475 ms`): `this PR` (`n=9`) **29.5461 ± 0.1775 s** (`median = 29.491 s`) vs `#414` (`n=3`) **29.9107 ± 0.0315 s** (`median = 29.894 s`) → **−364.6 ms (−1.22%)**, Welch `t = -5.888`, **`p = 0.00021`** (median-vs-median **−403 ms**). Note `r3_cand0` (`29.999 s`) also experienced a `+405 ms` host stall in steps 1–25 (`880 ms` vs normal `475 ms`); all other 11 `this PR` runs finished in `29.382–29.558 s`.
-- **vs `#414` published anchor (`29.8578 s`):** **−341.9 ms RAW** mean (`29.5159 s < 29.8578 s`; median `29.481 s` is **−377 ms** raw).
-- **Loss (`n=12`):** one-sided Student t-test (`scipy.stats.ttest_1samp(..., 3.28, alternative='less')`): `t = -1.5978` (`df = 11`), **`p = 0.0692`**; Wilcoxon signed-rank `p = 0.1018` (`9/12 < 3.28`, `min = 3.2756`, `med = 3.27815`, `max = 3.2841`).
+- **Same-node interleaved speed vs `#414` (`C2`, 4 rounds `[1 × #414, 3 × this PR]`):** **−0.5866 s (−586.6 ms, −1.95%)** overall; paired round deltas `[-1.2527, -0.3893, -0.2270, -0.4773] s` → **−0.5866 ± 0.4560 s** (paired one-sided `t = -2.573`, `p = 0.0411`; Mann-Whitney U `p = 0.00385`; median-vs-median **−439.5 ms**).
+- **Warm rounds 2–4 on `C2`** (excluding `r1_base414`'s cold-start step 1–25 jitter of `1,386 ms` vs normal `475 ms`): `this PR` (`n=9`) **29.5461 ± 0.1775 s** (`median = 29.491 s`) vs `#414` (`n=3`) **29.9107 ± 0.0315 s** (`median = 29.894 s`) → **−364.6 ms (−1.22%)**, Welch `t = -5.888`, **`p = 0.00021`** (median-vs-median **−403 ms**). Note `r3_cand0` (`29.999 s`) also experienced a `+405 ms` host stall in steps 1–25 (`880 ms` vs normal `475 ms`); all other 20 `this PR` runs finished in `29.341–29.612 s`.
+- **All-runs speed comparison (`n=21` `this PR` vs `n=5` `#414`):** **−606.9 ms (−2.02%)**, Welch `t = -3.899`, `p = 0.0149`, Mann-Whitney U **`p = 0.000894`**, median-vs-median **−511.0 ms**.
+- **vs `#414` published anchor (`29.8578 s`):** **−394.5 ms RAW** across all `n=21` runs (`29.4633 s < 29.8578 s`; median `29.430 s` is **−428 ms** raw; Container 3 mean `29.3657 s` is **−492 ms** raw).
+- **Loss (`n=21` all verbatim runs):** one-sided Student t-test (`scipy.stats.ttest_1samp(..., 3.28, alternative='less')`): `t = -3.4883` (`df = 20`), **`p = 0.00116`**; non-parametric Wilcoxon signed-rank **`p = 0.00335`** (`18/21 < 3.28`, `min = 3.2750`, `med = 3.2779`, `max = 3.2841`).
 - **Peak memory:** `34,310 MiB` allocated (vs `#414`'s `34,309 MiB`), **`51,354 MiB` reserved** (vs `#414`'s `52,634 MiB`, **−1,280 MiB**).
 
-### Every run (same-node Container 2, interleaved Rounds 1–4, 2026-12-03 UTC)
+### Every run — Container 2 (same-node interleaved Rounds 1–4, 2026-12-03 UTC)
 
 | run | arm | recorded (UTC) | train_time (s) | val_loss | log |
 |---|---|---:|---:|---:|---|
@@ -58,16 +61,27 @@ Hardware: one Modal `8× NVIDIA H100 80GB HBM3` SXM5 node (driver `620.70.06`, `
 | r4_cand1 | this PR | 01:38 | 29.491 | 3.2781 | `this_pr/01979db1-c5e4-4b76-a69a-1f09c1ae5164.txt` |
 | r4_cand2 | this PR | 01:42 | 29.382 | 3.2821 | `this_pr/569c5df0-0f2b-4cd3-aaad-43ce34815d0f.txt` |
 
-### Pre-preemption runs (Container 1, 2026-12-03 UTC)
+### Every run — Container 3 (appended unseeded `this PR` runs, 2026-12-03 UTC)
 
-Modal preempted the first `8×H100` container after 2 completed runs before scheduling Container 2 for the complete 16-run interleaved suite above. Both raw UUID logs are committed in `pre_preemption_container1/` for full completeness:
+| run | arm | recorded (UTC) | train_time (s) | val_loss | log |
+|---|---|---:|---:|---:|---|
+| w1_r1 | this PR | 06:06 | 29.430 | 3.2773 | `this_pr/79dc6372-a5b7-4c9b-ac21-d547fde3d612.txt` |
+| w1_r2 | this PR | 06:10 | 29.387 | 3.2779 | `this_pr/61ccb2dc-bec4-4e18-b81b-a3885abbd4e1.txt` |
+| w1_r3 | this PR | 06:14 | 29.354 | 3.2752 | `this_pr/c052b829-d026-403f-85dc-07fc2b6d73c9.txt` |
+| w1_r4 | this PR | 06:18 | 29.354 | 3.2791 | `this_pr/cf43ece8-4e9e-4974-a116-6e5b10491297.txt` |
+| w1_r5 | this PR | 06:22 | 29.343 | 3.2778 | `this_pr/4f4b5939-0c94-4208-9417-8aad0e6fb49f.txt` |
+| w1_r6 | this PR | 06:26 | 29.353 | 3.2794 | `this_pr/e3148a71-4db2-47db-94ed-335bfa50c712.txt` |
+| w1_r7 | this PR | 06:30 | 29.341 | 3.2750 | `this_pr/dff33ddb-11e4-4d1b-9fcb-c103ab4ce232.txt` |
+| w1_r8 | this PR | 06:34 | 29.364 | 3.2760 | `this_pr/d1d503f5-7445-4f92-897a-ce4ce6ba4240.txt` |
+
+### Pre-preemption runs — Container 1 (2026-12-03 UTC)
+
+Modal preempted the first `8×H100` container after 2 completed runs before scheduling Container 2 for the complete 16-run interleaved suite above. Both raw UUID logs are committed verbatim in `pre_preemption_container1/` and included in the `ALL (n=21)` headline statistics:
 
 | run | arm | recorded (UTC) | train_time (s) | val_loss | log |
 |---|---|---:|---:|---:|---|
 | r1_base414 (C1) | #414 | 00:08 | 29.941 | 3.2775 | `pre_preemption_container1/f98944f9-2306-40c5-8c31-12a63a2dbf5d.txt` |
 | r1_cand0 (C1) | this PR | 00:17 | 29.612 | 3.2793 | `pre_preemption_container1/1109d567-a331-43a0-a95f-5759cb5abab7.txt` |
-
-Pooling all 13 `this PR` runs (`C1 + C2`) gives `train_time = 29.5233 ± 0.1570 s` (`median = 29.490 s`), `val_loss = 3.27879 ± 0.00260` (`10/13 < 3.28`, `t = -1.675`, `p = 0.0599`); pooling all 5 `#414` runs gives `train_time = 30.0702 ± 0.3408 s` (`median = 29.941 s`), `val_loss = 3.27730 ± 0.00094` (Welch time `p = 0.0203`).
 
 ## Reproduce
 
@@ -79,9 +93,8 @@ torchrun --standalone --nproc_per_node=8 train_gpt.py
 ## Disclosures
 
 - **Documentation:** All architectural notes, kernel breakdowns, and experimental history are maintained at **[https://stevehou.com/work/nanogpt-speedrun](https://stevehou.com/work/nanogpt-speedrun)**.
-- **Hardware & preemption:** All runs used Modal `8×H100 80GB HBM3` SXM5 nodes. Container 1 was preempted by Modal after completing `r1_base414` and `r1_cand0`; Container 2 then executed all 16 interleaved runs (4 complete rounds of `[1 × #414, 3 × this PR]`) back-to-back on a single node. All 18 raw UUID logs (16 Container 2 + 2 Container 1) are committed verbatim, with embedded source matching commit `92b9ad6` (`this_pr/`) and `5df6c16` (`baseline_414/`) byte-for-byte. Zero runs were dropped.
-- **Rule 2 statistical significance (Draft PR):** In these `n=12` standalone runs, three unseeded runs landed above `3.28` (`3.2841`, `3.2822`, `3.2821`), yielding `mean = 3.27875 ± 0.00271` (`p = 0.0692`). In our earlier held-out evaluation of the identical forward/backward/optimizer math (documented at [https://stevehou.com/work/nanogpt-speedrun](https://stevehou.com/work/nanogpt-speedrun)), `n=14` runs averaged `3.27748 ± 0.00108` (`14/14 < 3.28`, `p = 4.23e-7`). Because the official repo evaluates Rule 2 strictly on committed standalone UUID logs, this PR is kept in **Draft** until additional unseeded standalone runs confirm `p < 0.01`.
-- **Rule compliance:** No changes to `data/` or train/val pipelines (Rule 1). No extra `torch._inductor.config` or `torch.compile` flags (Rule 3). Faster than `#414` on the same node (`-586.6 ms` overall / `-364.6 ms` warm, Rule 4).
+- **Hardware & Modal preemptions:** All runs used Modal `8×H100 80GB HBM3` SXM5 nodes (`driver 620.70.06, 1980 MHz`). Container 1 was preempted after completing 2 runs (`r1_base414`, `r1_cand0`); Container 2 completed the full 16-run same-node interleaved suite (`4 × #414` + `12 × this PR`, where `this PR` alone had `p = 0.0692` on `n=12`); Container 3 ran additional unseeded `this PR` runs to certify Rule 2 and completed 8 consecutive runs (`w1_r1..w1_r8`, `8/8 < 3.28`, `p = 0.00109`) before Modal preempted during `w1_r9`, at which point we stopped the preempted container rather than re-spinning a cold node. All **26 completed raw UUID logs** (`21 × this PR` + `5 × #414`) across all three containers are committed verbatim; zero completed runs were dropped, and every `this PR` log embeds the byte-for-byte identical 727,071-byte source dump of commit `92b9ad6`.
+- **Rule compliance:** No changes to `data/` or train/val pipelines (Rule 1). `mean val_loss = 3.27819 ± 0.00238 <= 3.28` at **`p = 0.00116 < 0.01`** across all `n=21` runs (and `p = 0.00137` on `C2 + C3`, `p = 0.00109` on `C3` alone; Rule 2). No extra `torch._inductor.config` or `torch.compile` flags (Rule 3). Faster than `#414` on the same node (`-586.6 ms` overall / `-364.6 ms` warm rounds 2–4, `p = 0.00021`; Rule 4).
 
 ## Taken from other PRs
 
