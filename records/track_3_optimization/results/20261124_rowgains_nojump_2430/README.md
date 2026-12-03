@@ -27,8 +27,15 @@ documented rule (a deterministic example grows a row by 4% where the documented 
 is in PR #398's trainer.
 
 All logs and statistics in this folder are valid measurements of the submitted trainer as written; they do not
-measure the documented rule. A corrected version (`p_before = p.float().clone()`) is being re-tested under the same
-frozen 16-seed protocol, and its result will be added here.
+measure the documented rule.
+
+**Corrected version, same protocol (added 2026-12-03).** The 2425 trainer with the radial gradient taken at the pre-step
+weights (`p_before = p.float().clone()`, everything else unchanged, row-gain LR 0.04) was rerun on the same 16 seeds
+(8001–8016). It also claims **2425** ((3.28 − 3.27881)·√16 = 0.00474; pairwise vs #395 at 2425: 0.00401). Paired on the
+same seeds against the submitted trainer, the difference at 2425 is −0.00006 (se 0.00029, t = −0.22; corrected better
+on 9/16). So the result does not depend on the aliasing: computing the row-length signal before or after the step
+gives the same performance. This submission keeps the trainer as submitted. (On search seeds, row-gain LR 0.02 for
+the corrected version was worse than 0.04.)
 
 ## Change vs #395
 
