@@ -75,6 +75,7 @@ def linear_relu_square_kernel(a_desc, b_desc, c_desc, aux_desc,
         post_scale = tl.load(post_scale_ptr)
         inv_dpre_scale = 1.0 / tl.load(dpre_scale_ptr)
 
+    run_amax = tl.zeros((BLOCK_SIZE_M,), dtype=tl.float32)
     for tile_id in tl.range(start_pid, num_tiles, NUM_SMS, flatten=True):
         pid_m = tile_id // num_pid_n
         pid_n = tile_id % num_pid_n
@@ -120,9 +121,7 @@ def linear_relu_square_kernel(a_desc, b_desc, c_desc, aux_desc,
                 aux_f8_desc.store([offs_am, offs_bn + BLOCK_SIZE_N // 2], q1)
                 if EMIT_T:
                     aux_t_desc.store([offs_bn + BLOCK_SIZE_N // 2, offs_am], tl.trans(q1))
-                # atomic_max, not a loop-carried scalar: tl.range(flatten=True) does not guarantee those.
-                tile_max = tl.max(tl.max(tl.maximum(c0_post.to(tl.float32), c1_post.to(tl.float32)), axis=1), axis=0)
-                tl.atomic_max(post_amax_ptr, tile_max)
+                run_amax = tl.maximum(run_amax, tl.max(tl.maximum(c0_post.to(tl.float32), c1_post.to(tl.float32)), axis=1))
         else:
             # aux is the e4m3 post: one [BM, BN] TMA box, re-split exactly like the accumulator.
             aux_tile = aux_w_desc.load([offs_am, offs_bn])
@@ -139,8 +138,13 @@ def linear_relu_square_kernel(a_desc, b_desc, c_desc, aux_desc,
             c_f8_desc.store([offs_am, offs_bn + BLOCK_SIZE_N // 2], q1)
             c_t_desc.store([offs_bn, offs_am], tl.trans(q0))
             c_t_desc.store([offs_bn + BLOCK_SIZE_N // 2, offs_am], tl.trans(q1))
-            tile_max = tl.max(tl.max(tl.maximum(tl.abs(c0f), tl.abs(c1f)), axis=1), axis=0)
-            tl.atomic_max(dpre_amax_ptr, tile_max)
+            run_amax = tl.maximum(run_amax, tl.max(tl.maximum(tl.abs(c0f), tl.abs(c1f)), axis=1))
+
+    if FORWARD:
+        if EMIT_F8:
+            tl.atomic_max(post_amax_ptr, tl.max(run_amax, axis=0))
+    else:
+        tl.atomic_max(dpre_amax_ptr, tl.max(run_amax, axis=0))
 
 
 # -----------------------------------------------------------------------------
