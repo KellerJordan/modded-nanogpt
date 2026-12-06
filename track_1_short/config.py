@@ -1,6 +1,6 @@
 """Run configuration: hyperparameters and the training-stage table.
 
-The run's own environment variables (DATA_PATH, NUM_SCHEDULED_ITERATIONS, TRAIN_SEED, PAIRED_REACH) are read here.
+The run's own environment variables (DATA_PATH, NUM_SCHEDULED_ITERATIONS, TRAIN_SEED, PAIRED_REACH_STAGES) are read here.
 The others: torchrun's RANK / LOCAL_RANK / WORLD_SIZE (distributed.py; train_gpt.py also reads
 LOCAL_RANK), PYTORCH_ALLOC_CONF (set by train_gpt.py), and CUDA_HOME (perf/kernels/cross_entropy.py,
 for the CE kernel's CUDA headers).
@@ -90,28 +90,36 @@ TRAINING_STAGES = [
 assert VIRTUAL_SEQ_CAP % BLOCK_SIZE == 0
 assert any(s.train_max_seq_len > VIRTUAL_SEQ_CAP for s in TRAINING_STAGES), "VIRTUAL_SEQ_CAP would be inert"
 
-# experiment/paired-window-92-h100: the paired-head layers' (0, 2, 5) attention reach, in tokens. They attend over
-# two interleaved copies of the stream (doubled positions), so their FA3 window becomes min(ws_short,
-# 2 * PAIRED_REACH) in every stage and at the final validation (model/gpt.py). Rotary tables, attention scale and
-# every other layer keep the record's windows.
-# 128 = this branch's setting, on by default (the pool runs train_gpt.py with no environment);
-# PAIRED_REACH=0 restores record #92's windows exactly.
-PAIRED_REACH = int(os.environ.get("PAIRED_REACH", "128"))
-assert PAIRED_REACH >= 0 and PAIRED_REACH % 64 == 0, f"PAIRED_REACH={PAIRED_REACH}: 0 or a positive multiple of 64"
+# experiment/paired-schedule-92-h100: the paired-head layers' (0, 2, 5) attention reach per training stage, in tokens
+# (stage 1, stage 2, stage 3, taper, extension; the final validation uses the extension's). They attend over two
+# interleaved copies of the stream (doubled positions), so their FA3 window becomes min(ws_short, 2 * reach) (model/gpt.py,
+# via ForwardScheduleConfig.ws_paired and the step-graph key; stage 3 and the taper share ws_short but not the reach).
+# Rotary tables, attention scale and every other layer keep the record's windows.
+# 64,64,64,128,128 = this branch's setting, on by default; PAIRED_REACH_STAGES=0,0,0,0,0 restores record #92 exactly.
+PAIRED_REACH_STAGES = tuple(int(x) for x in os.environ.get("PAIRED_REACH_STAGES", "64,64,64,128,128").split(","))
+assert len(PAIRED_REACH_STAGES) == len(TRAINING_STAGES), f"PAIRED_REACH_STAGES={PAIRED_REACH_STAGES}: one per stage"
+assert all(r >= 0 and r % 64 == 0 for r in PAIRED_REACH_STAGES),     f"PAIRED_REACH_STAGES={PAIRED_REACH_STAGES}: 0 or positive multiples of 64"
 
 
-def paired_window_tokens(ws_short: int, reach: int | None = None) -> int:
+def paired_window_tokens(ws_short: int, reach: int) -> int:
     """The paired-head layers' window in doubled positions (their reach is half of it, in tokens): the record's
-    ws_short, capped at 2 * reach. reach None = PAIRED_REACH; 0 = the record."""
-    reach = PAIRED_REACH if reach is None else reach
+    ws_short, capped at 2 * reach; reach 0 = the record."""
     return ws_short if reach == 0 else min(ws_short, 2 * reach)
 
 
-def paired_reach_proof_line(reach: int | None = None) -> str:
-    """Startup line: the paired layers' reach in tokens per training stage and at the final validation (whose
-    short window is the last stage's), next to the record's."""
-    reach = PAIRED_REACH if reach is None else reach
-    ws = [stage.window_sizes[0] * BLOCK_SIZE for stage in TRAINING_STAGES]
+def stage_paired_window(stage: TrainingStage, reaches: tuple[int, ...] | None = None) -> int:
+    """The paired layers' window (doubled positions) in this training stage (an entry of TRAINING_STAGES)."""
+    reaches = PAIRED_REACH_STAGES if reaches is None else reaches
+    index = next(i for i, s in enumerate(TRAINING_STAGES) if s is stage)
+    return paired_window_tokens(stage.window_sizes[0] * BLOCK_SIZE, reaches[index])
+
+
+def paired_reach_proof_line(reaches: tuple[int, ...] | None = None) -> str:
+    """Startup line: the paired layers' reach in tokens per training stage and at the final validation (the last
+    stage's), next to the record's."""
+    reaches = PAIRED_REACH_STAGES if reaches is None else reaches
+    got = [stage_paired_window(s, reaches) // 2 for s in TRAINING_STAGES]
+    record = [s.window_sizes[0] * BLOCK_SIZE // 2 for s in TRAINING_STAGES]
     j = lambda xs: ",".join(map(str, xs))  # noqa: E731
-    return (f"PAIRED_REACH={reach} paired_reach stages={j(paired_window_tokens(w, reach) // 2 for w in ws)} "
-            f"val={paired_window_tokens(ws[-1], reach) // 2} record={j(w // 2 for w in ws)} layers=0,2,5")
+    return (f"PAIRED_REACH_STAGES={j(reaches)} paired_reach stages={j(got)} val={got[-1]} record={j(record)} "
+            f"layers=0,2,5")

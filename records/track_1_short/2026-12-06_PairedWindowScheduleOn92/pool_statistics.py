@@ -1,14 +1,14 @@
 """Statistics of a run pool: this branch's logs in this_pr/, record #92's same-node logs in baseline/.
 
     pip install scipy
-    python records/track_1_short/2026-12-06_PairedWindow128On92/pool_statistics.py
+    python records/track_1_short/2026-12-06_PairedWindowScheduleOn92/pool_statistics.py
 
 Every log in the two folders counts; none is dropped. Prints, per pool, the mean and sample std of the
 final validation loss and of the training time; for the candidate the one-sided p-value that its mean
 loss is < 3.28 (rule 2 needs p < 0.01); and the time difference to the baseline with a one-sided Welch
 test that the candidate is faster (rule 4). Each log must be an 8xH100 run of all 1194 steps on torch
-2.10.0+cu128; a candidate log must carry the printed PAIRED_REACH=128 proof line (rank 0), a baseline log
-must not carry any PAIRED_REACH line.
+2.10.0+cu128; a candidate log must carry the printed PAIRED_REACH_STAGES=64,64,64,128,128 proof line (rank 0), a baseline
+log must not carry any PAIRED_REACH_STAGES line.
 """
 import math
 import re
@@ -19,9 +19,10 @@ GATE = 3.28
 EXPECTED_STEPS = 1194
 FINAL_RE = re.compile(r"step:(?P<steps>\d+)/(?P=steps) val_loss:(?P<loss>[0-9.]+) train_time:(?P<time_ms>\d+)ms")
 # The printed lines, not the source code the log starts with (the source spells them as f-strings).
-REACH_ON = re.compile(r"^PAIRED_REACH=128 paired_reach stages=64,128,128,128,128 val=128 record=64,192,320,320,384 "
+REACH_ON = re.compile(r"^PAIRED_REACH_STAGES=64,64,64,128,128 paired_reach stages=64,64,64,128,128 val=128 "
+                      r"record=64,192,320,320,384 "
                       r"layers=0,2,5$", re.M)
-REACH_ANY = re.compile(r"^PAIRED_REACH=\d+ paired_reach", re.M)
+REACH_ANY = re.compile(r"^PAIRED_REACH_STAGES=[\d,]+ paired_reach", re.M)
 STACK = "Running PyTorch 2.10.0+cu128"
 
 
@@ -45,10 +46,10 @@ def parse_run(path, capped):
     assert STACK in text, f"{path}: not the pinned torch build"
     note = ""
     if capped:
-        assert REACH_ON.search(text), f"{path}: no 'PAIRED_REACH=128 paired_reach ...' line: not a window-128 run"
-        assert len(REACH_ANY.findall(text)) == 1, f"{path}: expected one PAIRED_REACH line"
+        assert REACH_ON.search(text), f"{path}: no 'PAIRED_REACH_STAGES=64,64,64,128,128 ...' line: not a schedule run"
+        assert len(REACH_ANY.findall(text)) == 1, f"{path}: expected one PAIRED_REACH_STAGES line"
     else:
-        assert not REACH_ANY.search(text), f"{path}: a PAIRED_REACH run in the baseline pool"
+        assert not REACH_ANY.search(text), f"{path}: a PAIRED_REACH_STAGES run in the baseline pool"
     return float(final["loss"]), int(final["time_ms"]) / 1000, note
 
 

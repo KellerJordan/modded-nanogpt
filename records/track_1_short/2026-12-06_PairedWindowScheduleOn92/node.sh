@@ -2,15 +2,15 @@
 # Everything that runs inside the record's Docker image on the 8xH100 node, from the repository root.
 #
 #   node.sh smoke                     setup, the FA3 window check (gpu_check.py), one candidate run
-#   node.sh pool <candidate> <base>   setup, the interleaved pool (run_pool.sh: this branch, PAIRED_REACH=128 by
-#                                     default, vs record #92 at 4ea6b93), the statistics (planned: pool 12 6)
+#   node.sh pool <candidate> <base>   setup, the interleaved pool (run_pool.sh: this branch, PAIRED_REACH_STAGES=64,64,64,128,128
+#                                     by default, vs record #92 at 4ea6b93), the statistics (planned: pool 12 6)
 #
 # Setup is idempotent: the stack check, the data, and the attention kernel pre-seeded into a cache next
 # to the repository so the runs go offline (anonymous get_kernel can return 401: the record's README,
 # "Five things that will bite you", item 2).
 set -euo pipefail
 
-here=records/track_1_short/2026-12-06_PairedWindow128On92
+here=records/track_1_short/2026-12-06_PairedWindowScheduleOn92
 [[ -f train_gpt.py && -d $here ]] || { echo "run from the repository root" >&2; exit 1; }
 mode=${1:?smoke or pool}
 
