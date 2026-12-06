@@ -1,4 +1,4 @@
-# Track 1: Paired-layer look-back schedule (-0.44s, -1.09% same hardware, n=12)
+# Track 1: Near-sighted attention for paired layers (-0.44s, -1.09% same hardware, n=12)
 
 ## Summary
 
