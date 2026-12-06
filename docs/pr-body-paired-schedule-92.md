@@ -23,6 +23,16 @@ This PR meets all record rules: the mean loss is below 3.28 (p = 1.0e-7), the ti
 
 These layers attend over two interleaved copies of each token, so the FA3 window is twice the look-back. One window value per stage is passed through `ForwardScheduleConfig.ws_paired` and the CUDA-graph step key. Stage 3 and the taper share the other layers' windows, but not this one. Validation uses 128, the same as the end of training.
 
+## How we found it
+
+Steps 1-4 ran on a single-GPU RTX 5090 port of #92 with paired seeds.
+
+1. **More look-back did not help.** We let every attention layer look back 2,560 tokens. Loss got slightly worse (+1.6 millinats), so the record already gets what far context is worth.
+2. **Where does attention land?** We recomputed each layer's attention exactly on a trained model. Layers 0, 2 and 5 put 85-89% of their attention within 64 tokens and only about 2% beyond 256, although they can see 384.
+3. **Cut the window.** Capping it at 128 tokens cost +0.3 millinats for 1.5% less time. Capping it at 64 saved 2.5% but cost +1.5 millinats. Training at 64 and widening only for validation failed (+108 millinats): the layers must train with the window they are evaluated with.
+4. **Schedule.** Using 64 while the windows are growing and 128 for the last stages gave +0.3 millinats at 1.8% less time, the best balance (4 seeds).
+5. **8xH100.** A window of 128 everywhere saved 0.27 s. The schedule saved 0.44 s and is this PR.
+
 ## Size and files
 
 51 changed lines in 6 files, plus a startup line that prints the schedule. Logs and scripts: `records/track_1_short/2026-12-06_PairedWindowScheduleOn92/`.
