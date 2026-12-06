@@ -21,7 +21,10 @@ This PR meets all record rules: the mean loss is below 3.28 (p = 1.0e-7), the ti
 
 ## How it works
 
-These layers attend over two interleaved copies of each token, so the FA3 window is twice the look-back. One window value per stage is passed through `ForwardScheduleConfig.ws_paired` and the CUDA-graph step key. Stage 3 and the taper share the other layers' windows, but not this one. Validation uses 128, the same as the end of training.
+- Layers 0, 2 and 5 see every token twice (two copies side by side), so a look-back of 64 tokens is a window of 128 positions in the attention kernel.
+- Each training stage gets its own window for these three layers. The other layers keep the record's windows.
+- Stage 3 and the taper have the same windows for the other layers but different ones here, so this window is passed to the model separately and is part of the CUDA-graph key. Each stage then replays a graph with the right window.
+- Validation uses 128 tokens, the same as the end of training.
 
 ## How we found it
 
