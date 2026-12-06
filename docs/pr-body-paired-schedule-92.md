@@ -33,13 +33,13 @@ Reading the diagram from left to right:
 
 ## How we found it
 
-Steps 1-4: single RTX 5090, port of #92, paired seeds.
+Steps 1-4 ran on our single-GPU RTX 5090 port of #92, comparing each change with the record on the same seeds.
 
-1. **More look-back:** all layers at 2,560 tokens gave no gain (+1.6 millinats).
-2. **Where attention lands:** layers 0, 2, 5 put 85-89% within 64 tokens, ~2% beyond 256 (of 384).
-3. **Cut the window:** 128 tokens: +0.3 millinats, -1.5% time. 64 tokens: +1.5 millinats, -2.5%. 64 in training, wide at validation: +108 millinats (train and validate alike).
-4. **Schedule:** 64, then 128 in the last stages: +0.3 millinats, -1.8% (4 seeds).
-5. **8xH100:** 128 everywhere: -0.27 s. Schedule: -0.44 s (this PR).
+1. **Seeing further does not help.** We let every attention layer look back 2,560 tokens. The loss did not improve (+1.6 millinats).
+2. **These layers only look close.** We measured where attention lands in a trained model. Layers 0, 2 and 5 put 85-89% of it within 64 tokens and only ~2% beyond 256, although they can see 384.
+3. **So we cut their window.** At 128 tokens the loss barely moved (+0.3 millinats) and training was 1.5% faster. At 64 tokens it was 2.5% faster but the loss rose by 1.5 millinats. Training at 64 and widening the window only for validation broke the model (+108 millinats): the layers must be scored with the window they were trained with.
+4. **64 first, 128 at the end.** This schedule kept the loss of the 128 cut (+0.3 millinats) and was 1.8% faster (4 seeds).
+5. **On 8xH100.** A 128 window everywhere saved 0.27 s. The schedule saved 0.44 s, so it is this PR.
 
 ## Size and files
 
@@ -47,4 +47,4 @@ Steps 1-4: single RTX 5090, port of #92, paired seeds.
 
 ## Reference
 
-This work is part of my master's lab rotation at Heinrich Heine University Düsseldorf (HHU), under the supervision of Prof. Paul Swoboda (@pawelswoboda). Special thanks to him for his guidance and support.
+This work is part of my master's lab rotation at Heinrich Heine University Düsseldorf (HHU), under the supervision of Prof. Paul Swoboda (@pawelswoboda). Special thanks to him for his supervision and support.
