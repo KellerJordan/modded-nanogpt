@@ -1,6 +1,6 @@
 """Run configuration: hyperparameters and the training-stage table.
 
-The run's own environment variables (DATA_PATH, NUM_SCHEDULED_ITERATIONS, TRAIN_SEED) are read here.
+The run's own environment variables (DATA_PATH, NUM_SCHEDULED_ITERATIONS, TRAIN_SEED, PAIRED_REACH) are read here.
 The others: torchrun's RANK / LOCAL_RANK / WORLD_SIZE (distributed.py; train_gpt.py also reads
 LOCAL_RANK), PYTORCH_ALLOC_CONF (set by train_gpt.py), and CUDA_HOME (perf/kernels/cross_entropy.py,
 for the CE kernel's CUDA headers).
@@ -89,3 +89,29 @@ TRAINING_STAGES = [
 ]
 assert VIRTUAL_SEQ_CAP % BLOCK_SIZE == 0
 assert any(s.train_max_seq_len > VIRTUAL_SEQ_CAP for s in TRAINING_STAGES), "VIRTUAL_SEQ_CAP would be inert"
+
+# experiment/paired-window-92-h100: the paired-head layers' (0, 2, 5) attention reach, in tokens. They attend over
+# two interleaved copies of the stream (doubled positions), so their FA3 window becomes min(ws_short,
+# 2 * PAIRED_REACH) in every stage and at the final validation (model/gpt.py). Rotary tables, attention scale and
+# every other layer keep the record's windows.
+# 128 = this branch's setting, on by default (the pool runs train_gpt.py with no environment);
+# PAIRED_REACH=0 restores record #92's windows exactly.
+PAIRED_REACH = int(os.environ.get("PAIRED_REACH", "128"))
+assert PAIRED_REACH >= 0 and PAIRED_REACH % 64 == 0, f"PAIRED_REACH={PAIRED_REACH}: 0 or a positive multiple of 64"
+
+
+def paired_window_tokens(ws_short: int, reach: int | None = None) -> int:
+    """The paired-head layers' window in doubled positions (their reach is half of it, in tokens): the record's
+    ws_short, capped at 2 * reach. reach None = PAIRED_REACH; 0 = the record."""
+    reach = PAIRED_REACH if reach is None else reach
+    return ws_short if reach == 0 else min(ws_short, 2 * reach)
+
+
+def paired_reach_proof_line(reach: int | None = None) -> str:
+    """Startup line: the paired layers' reach in tokens per training stage and at the final validation (whose
+    short window is the last stage's), next to the record's."""
+    reach = PAIRED_REACH if reach is None else reach
+    ws = [stage.window_sizes[0] * BLOCK_SIZE for stage in TRAINING_STAGES]
+    j = lambda xs: ",".join(map(str, xs))  # noqa: E731
+    return (f"PAIRED_REACH={reach} paired_reach stages={j(paired_window_tokens(w, reach) // 2 for w in ws)} "
+            f"val={paired_window_tokens(ws[-1], reach) // 2} record={j(w // 2 for w in ws)} layers=0,2,5")

@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from track_1_short.config import paired_window_tokens
 from track_1_short.model.attention import AttnArgs, CausalSelfAttention, Yarn
 from track_1_short.model.layers import CastedLinearT, next_multiple_of_n, norm
 from track_1_short.ngram_table import NGRAM_SIGN_POOL_ROWS
@@ -559,6 +560,11 @@ class GPT(nn.Module):
         ws_short, ws_long = schedule_cfg.ws_short, schedule_cfg.ws_long
         # sliding-window sizes and key shift: the long windows get the partial key offset
         bm_sizes = [ws_long if i in LONG_WINDOW_LAYERS else ws_short for i in range(self.num_layers)]
+        # PAIRED_REACH (experiment/paired-window-92-h100): the paired-head layers' window (doubled positions) is
+        # capped; FA3's backward uses the same window, so it stays exact.
+        ws_paired = paired_window_tokens(ws_short)
+        for i in PAIRED_HEAD_LAYERS:
+            bm_sizes[i] = ws_paired
         key_offset = [i in LONG_WINDOW_LAYERS for i in range(self.num_layers)]
 
         # FP8 is training-only; validation runs the bf16 path.
