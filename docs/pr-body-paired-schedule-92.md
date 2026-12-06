@@ -35,7 +35,7 @@ Reading the diagram from left to right:
 
 Steps 1-4 ran on our single-GPU RTX 5090 port of #92, comparing each change with the record on the same seeds.
 
-1. **Seeing further does not help.** We let every attention layer look back 2,560 tokens. The loss did not improve (+1.6 millinats).
+1. **Seeing further does not help.** In #92 the short layers see at most 384 tokens, while the long layers 3 and 10 see 1,664 in training and 2,560 at validation. We let all 7 attention layers see 2,560 tokens. The loss did not improve (+1.6 millinats).
 2. **These layers only look close.** We measured where attention lands in a trained model. Layers 0, 2 and 5 put 85-89% of it within 64 tokens and only ~2% beyond 256, although they can see 384.
 3. **So we cut their window.** At 128 tokens the loss barely moved (+0.3 millinats) and training was 1.5% faster. At 64 tokens it was 2.5% faster but the loss rose by 1.5 millinats. Training at 64 and widening the window only for validation broke the model (+108 millinats): the layers must be scored with the window they were trained with.
 4. **64 first, 128 at the end.** This schedule kept the loss of the 128 cut (+0.3 millinats) and was 1.8% faster (4 seeds).
