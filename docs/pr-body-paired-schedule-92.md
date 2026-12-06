@@ -33,13 +33,13 @@ Reading the diagram from left to right:
 
 ## How we found it
 
-Steps 1-4 ran on a single-GPU RTX 5090 port of #92 with paired seeds.
+Steps 1-4: single RTX 5090, port of #92, paired seeds.
 
-1. **More look-back did not help.** We let every attention layer look back 2,560 tokens. Loss got slightly worse (+1.6 millinats), so the record already gets what far context is worth.
-2. **Where does attention land?** We recomputed each layer's attention exactly on a trained model. Layers 0, 2 and 5 put 85-89% of their attention within 64 tokens and only about 2% beyond 256, although they can see 384.
-3. **Cut the window.** Capping it at 128 tokens cost +0.3 millinats for 1.5% less time. Capping it at 64 saved 2.5% but cost +1.5 millinats. Training at 64 and widening only for validation failed (+108 millinats): the layers must train with the window they are evaluated with.
-4. **Schedule.** Using 64 while the windows are growing and 128 for the last stages gave +0.3 millinats at 1.8% less time, the best balance (4 seeds).
-5. **8xH100.** A window of 128 everywhere saved 0.27 s. The schedule saved 0.44 s and is this PR.
+1. **More look-back:** all layers at 2,560 tokens gave no gain (+1.6 millinats).
+2. **Where attention lands:** layers 0, 2, 5 put 85-89% within 64 tokens, ~2% beyond 256 (of 384).
+3. **Cut the window:** 128 tokens: +0.3 millinats, -1.5% time. 64 tokens: +1.5 millinats, -2.5%. 64 in training, wide at validation: +108 millinats (train and validate alike).
+4. **Schedule:** 64, then 128 in the last stages: +0.3 millinats, -1.8% (4 seeds).
+5. **8xH100:** 128 everywhere: -0.27 s. Schedule: -0.44 s (this PR).
 
 ## Size and files
 
