@@ -23,8 +23,8 @@ This PR meets all record rules: the mean loss is below 3.28 (p = 1.0e-7), the ti
 
 - Layers 0, 2 and 5 see every token twice (two copies side by side), so a look-back of 64 tokens is a window of 128 positions in the attention kernel.
 - Each training stage gets its own window for these three layers. The other layers keep the record's windows.
-- Stage 3 and the taper have the same windows for the other layers but different ones here, so this window is passed to the model separately and is part of the CUDA-graph key. Each stage then replays a graph with the right window.
-- Validation uses 128 tokens, the same as the end of training.
+- The record records each stage's GPU work once (a CUDA graph) and replays it, so the window is fixed inside each recording. Stage 3 and the taper used to share one recording, but now their windows differ (64 vs 128), so each gets its own.
+- The final validation uses a look-back of 128 tokens, the same as the last training stage.
 
 ## How we found it
 
