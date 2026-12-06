@@ -4,7 +4,7 @@
 
 The paired-head layers 0, 2 and 5 now look back 64 tokens in stages 1-3 and 128 tokens after that. In record #92 their look-back grows to 384 tokens. Nothing else changes.
 
-![Paired-layer look-back schedule: layers 0, 2, 5 reach 64 then 128 tokens instead of up to 384](paired_schedule.png)
+![Paired-layer look-back schedule: layers 0, 2, 5 reach 64 then 128 tokens instead of up to 384](https://raw.githubusercontent.com/x4ahmed/modded-nanogpt/0862a6b5b55f13a23c43883a782a232f18eae7cd/records/track_1_short/2026-12-06_PairedWindowScheduleOn92/paired_schedule.png)
 
 ## Result
 
