@@ -36,6 +36,7 @@ from track_1_short.config import (
     SPLIT_EMBED_STAGE,
     TRAINING_STAGES,
     WS_POST_YARN_EXT,
+    paired_reach_proof_line,
     Hyperparameters,
 )
 from track_1_short.data import ScheduledBatches, cu_seqlens_rows, distributed_data_generator
@@ -164,6 +165,7 @@ def main():
         f"seed={'random' if args.train_seed is None else args.train_seed} "
         f"steps={training_schedule.total_steps} stage boundaries={training_schedule.boundaries}"
     )
+    print0(paired_reach_proof_line(), console=True)
     model.cast_matrix_weights_bf16()
     for param in model.parameters():
         dist.broadcast(param.detach(), 0)

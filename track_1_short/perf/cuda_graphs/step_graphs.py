@@ -100,6 +100,7 @@ def live_key(batch: Batch, cfg: ForwardScheduleConfig) -> StepGraphKey:
         candidates=0 if cfg.sampled_loss is None else cfg.sampled_loss.rows.shape[0],
         ws_short=cfg.ws_short,
         ws_long=cfg.ws_long,
+        ws_paired=cfg.ws_paired,
         max_seq_len=cfg.train_max_seq_len,
     )
 

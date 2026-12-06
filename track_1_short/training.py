@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 import torch
 
-from track_1_short.config import BLOCK_SIZE, VIRTUAL_SEQ_CAP
+from track_1_short.config import BLOCK_SIZE, VIRTUAL_SEQ_CAP, stage_paired_window
 from track_1_short.model.gpt import ForwardScheduleConfig
 from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
@@ -143,6 +143,7 @@ class TrainingManager():
             prefix_weight = self.prefix_weight,
             ws_short = self.ws_short * BLOCK_SIZE,
             ws_long = self.ws_long * BLOCK_SIZE,
+            ws_paired = self.ws_paired,
             # The loader cuts documents longer than VIRTUAL_SEQ_CAP into attention segments.
             train_max_seq_len = min(self.train_max_seq_len, VIRTUAL_SEQ_CAP),
             sampled_loss = sampled_loss,
@@ -168,6 +169,7 @@ class TrainingManager():
 
         self.train_max_seq_len = stage.train_max_seq_len
         self.ws_long = new_ws_long
+        self.ws_paired = stage_paired_window(stage)  # PAIRED_REACH_STAGES
         self.mtp_weights = self.schedule.mtp_weights[step]
         self.prefix_weight = self.schedule.prefix_weights[step]
 
@@ -212,6 +214,7 @@ class TrainingManager():
 
         stage, _ = self.schedule.lookup(0)
         self.ws_short, self.ws_long = stage.window_sizes
+        self.ws_paired = stage_paired_window(stage)  # PAIRED_REACH_STAGES
         self.train_max_seq_len = stage.train_max_seq_len
         for yarn in (self.model.yarn, self.model.yarn_paired_head, self.model.yarn_wide):
             yarn.reset()
