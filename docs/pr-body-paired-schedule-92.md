@@ -21,11 +21,15 @@ This PR meets all record rules: the mean loss is below 3.28 (p = 1.0e-7), the ti
 
 ## How it works
 
-- Layers 0, 2 and 5 see every token twice (two copies side by side), so a look-back of 64 tokens is a window of 128 positions in the attention kernel.
-- Each training stage gets its own window for these three layers. The other layers keep the record's windows.
-- In the record, these layers' window is copied from the other short layers' window. That no longer works: stage 3 and the taper have the same short window, but here they need 64 and 128. So the model now gets this window as its own setting.
-- The record records each stage's GPU work once (a CUDA graph) and replays it, so the window is fixed inside each recording. The new setting is part of the recording's key, so every stage replays a recording with its own window.
-- The final validation uses a look-back of 128 tokens, the same as the last training stage.
+Reading the diagram from left to right:
+
+- **Paired layers 0, 2, 5:** these layers see every token twice, so a look-back of 64 tokens is 128 positions in the attention kernel.
+- **Look-back chart, gray:** in record #92 these layers look back 64 → 192 → 320 → 384 tokens as training goes on.
+- **Look-back chart, purple:** this PR uses 64 tokens up to step 1107 and 128 for the last 87 steps and the final validation.
+- **Gray area:** the attention work this PR removes. All other layers, the data and the schedule stay as in #92.
+- **Less attention:** the attention kernel does less work in these three layers; the model and its parameters are unchanged.
+- **Results:** 0.44 s faster on 8xH100, with loss within noise.
+- **Code:** the window is a per-stage setting of its own and is part of each stage's CUDA-graph key, so every stage replays with its own window.
 
 ## How we found it
 
