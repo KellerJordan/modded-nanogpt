@@ -1,6 +1,7 @@
 # Paired-layer reach schedule on record #92, 8xH100 (branch experiment/paired-schedule-92-h100)
 
-**Status (2026-12-06):** built, CPU-tested (8/8), not yet run on a GPU. Base: record #92 `4ea6b93` (upstream master;
+**Status (2026-12-06):** pool 12+6 DONE on 8xH100: rule 2 passes, -0.439 s (-1.09%) vs record #92, Welch
+p 1.3e-8. This is the #92 record PR. Base: record #92 `4ea6b93` (upstream master;
 same-node record runs in our 2026-11-16 pool: 40.235 +/- 0.017 s, val 3.27608 +/- 0.00136, n=9). Setting: paired
 layers 0, 2, 5 reach 64,64,64,128,128 tokens by stage (validation 128). User 2026-12-06: "build it for #92, I am trying
 to open a new PR here" (the best #92 point on the 5090). Branched from experiment/paired-window-92-h100 (window 128,
@@ -39,3 +40,19 @@ pool_statistics (1194 steps, proof-line regexes), kit.
   about 0.02-0.04 s, so a 0.1 s saving shows at 12 vs 6.
 - Forecast: time -0.15 to -0.5 s of ~40.2 s; loss +0 to +0.7 mnat. Compare with pool 4 (window 128) on the same node.
 - Go: rule 2 passes and the candidate is faster (Welch p < 0.01) -> record PR on #92.
+
+## Result (Nebius 8xH100, 2026-12-06, pool 12+6, logs `../h100-logs/paired-schedule-on-92`)
+Smoke: GPU CHECK PASSED (all 4 capped windows), proof line present, 3.2761 / 40.129 s (not counted). Pool
+20:03-21:06 UTC, legs ~3.3 min, POOL DONE candidate=12 baseline=6; all 18 logs pass pool_statistics' checks (1194
+steps, proof line on candidates only, record commit on baselines).
+
+| Arm | n | val_loss | train_time |
+| --- | --- | --- | --- |
+| Schedule 64,64,64,128,128 | 12 | 3.276475 +/- 0.001075 | 40.004 +/- 0.059 s |
+| Record #92 (4ea6b93) | 6 | 3.275583 +/- 0.001165 | 40.443 +/- 0.058 s |
+
+- Rule 2: mean val < 3.28, t = -11.35, one-sided p = 1.0e-7: PASS.
+- Rule 4: -0.439 s (-1.09%), one-sided Welch p = 1.3e-8. Loss +0.89 mnat (inside noise, SD ~1.1 mnat per run).
+- First candidate leg slow (40.187 s, first after the smoke); the other 11 sit at 39.967-40.006 s. All legs count.
+- vs window 128 on #92 (pool 4, same node, 4+2): -0.265 s (-0.66%). The schedule saves ~0.17 s more: the #92 PR uses
+  the schedule; no further window-128 legs.
