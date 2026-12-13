@@ -7,6 +7,8 @@ from track_1_short.config import SCHEDULE_GROWTH_STAGE, SCHEDULE_GROWTH_STEPS, T
 
 # The lr cooldown decays linearly to this absolute multiplier (record #360's code; its README says 0.20).
 LR_FLOOR = 0.30
+# Stage-4-only linear LR cooldown over the 20 untied batch-8 extension steps (LR_FLOOR -> EXT_LR_END).
+EXT_LR_END = 0.18
 
 class TrainingSchedule:
     """
@@ -72,6 +74,9 @@ class TrainingSchedule:
         if step >= cd_start:
             t = min(1.0, (step - cd_start) / (self.scheduled_iterations - cd_start))
             lr = lr * (1 - t) + LR_FLOOR * t
+        if step >= self.scheduled_iterations:
+            te = min(1.0, (step - self.scheduled_iterations) / max(1, self.total_steps - self.scheduled_iterations))
+            lr = LR_FLOOR * (1.0 - te) + EXT_LR_END * te
         return lr
 
 
