@@ -471,9 +471,11 @@ def prime_stage_cache():
 # on every gradient GEMM). Output is bf16 to match the bank grad dtype; fp32 would double the
 # reduce_scatter volume.
 
+from track_1_short.perf.kernels.selected_lt import selected_mm
+
 def _f8_mm_op(name, transpose_b, fast_accum):
     def _fn(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: torch.Tensor) -> torch.Tensor:
-        return torch._scaled_mm(a, b.T if transpose_b else b, out_dtype=torch.bfloat16, scale_a=a_scale,
+        return selected_mm(a, b.T if transpose_b else b, out_dtype=torch.bfloat16, scale_a=a_scale,
                                 scale_b=b_scale, use_fast_accum=fast_accum)
     _fn.__name__ = name + "_op"
     op = torch.library.custom_op("nanogpt::" + name, _fn, mutates_args=())
@@ -493,8 +495,8 @@ dx_f8_op = _f8_mm_op("dx_f8", transpose_b=False, fast_accum=False)    # dx  = dp
 @torch.library.custom_op("nanogpt::wg_f8_into", mutates_args={"bank_grad"})
 def wg_f8_into(a: torch.Tensor, b: torch.Tensor, a_scale: torch.Tensor, b_scale: torch.Tensor, bank_grad: torch.Tensor,
                index: int) -> None:
-    torch._scaled_mm(a, b.T, out_dtype=torch.bfloat16, scale_a=a_scale, scale_b=b_scale, use_fast_accum=False,
-                     out=bank_grad.flatten(0, 1)[index])
+    from track_1_short.perf.kernels.selected_lt import run
+    run(a, b.T, a_scale, b_scale, False, 14, bank_grad.flatten(0, 1)[index])
 
 
 @wg_f8_into.register_fake

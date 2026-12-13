@@ -103,6 +103,46 @@ def _copy_fwd_kernel(Q, K, S0, DOC, TOK, TGT, DSTART, P_OUT, A_OUT, LSE_OUT, N, 
     tl.store(A_OUT + offs_m, tl.exp(s0 - m_i) / l_i)
     tl.store(LSE_OUT + offs_m, m_i + tl.log(l_i))
 
+@triton.jit
+def _copy_fwd_kernel_fast(Q, K, S0, DOC, TOK, TGT, DSTART, P_OUT, A_OUT, LSE_OUT, N, L, LB, scale,
+                     D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, NK: tl.constexpr):
+    # NK shifts share one attention: shift kk copies the token kk after the source (TOK row kk = input[j + kk]) for
+    # target row kk (= the target kk steps ahead), counting only sources with j + kk <= query (no future tokens).
+    m0 = tl.program_id(0) * BM
+    offs_m = m0 + tl.arange(0, BM)
+    offs_d = tl.arange(0, D)
+    q = tl.load(Q + offs_m[:, None] * D + offs_d[None, :])
+    s0 = tl.load(S0 + offs_m)
+    starts = tl.load(DSTART + offs_m)
+    band_lo = (m0 // L) * L - L  # all queries of the tile share an L-block (BM divides L)
+    lo = tl.maximum(tl.maximum(tl.load(DSTART + m0), band_lo), m0 - LB)
+    lo = (tl.maximum(lo, 0) // BN) * BN
+    m_i = s0  # the sink is the running max's starting point, so rows without sources are well defined
+    l_i = tl.full([BM], 1.0, tl.float32)
+    acc = tl.zeros([BM], tl.float32)
+    for n0 in range(lo, m0 + BM, BN):
+        offs_n = n0 + tl.arange(0, BN)
+        k = tl.load(K + offs_n[:, None] * D + offs_d[None, :])
+        s = tl.dot(q, tl.trans(k)) * scale
+        valid = (offs_n[None, :] < offs_m[:, None]) & (offs_n[None, :] >= starts[:, None])
+        s = tl.where(valid, s, float('-inf'))
+        m_new = tl.maximum(m_i, tl.max(s, axis=1))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(s - m_new[:, None])
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha
+        for kk in tl.static_range(NK):
+            tok = tl.load(TOK + kk * N + offs_n)
+            tgt = tl.load(TGT + kk * N + offs_m)
+            hit = (tok[None, :] == tgt[:, None])
+            acc += tl.sum(tl.where(hit, p, 0.0), axis=1)
+        m_i = m_new
+    for kk in tl.static_range(NK):
+        tl.store(P_OUT + kk * N + offs_m, acc / l_i)
+    tl.store(A_OUT + offs_m, tl.exp(s0 - m_i) / l_i)
+    tl.store(LSE_OUT + offs_m, m_i + tl.log(l_i))
+
+
 
 @triton.jit
 def _copy_bwd_dq_kernel(Q, K, DOC, TOK, TGT, DSTART, LSE, GP, DROW, DQ, N, L, LB, scale,
@@ -136,6 +176,38 @@ def _copy_bwd_dq_kernel(Q, K, DOC, TOK, TGT, DSTART, LSE, GP, DROW, DQ, N, L, LB
         ds = a * (gm - drow[:, None])
         dq += tl.dot(ds.to(k.dtype), k)
     tl.store(DQ + offs_m[:, None] * D + offs_d[None, :], (dq * scale).to(DQ.dtype.element_ty))
+
+@triton.jit
+def _copy_bwd_dq_kernel_fast(Q, K, DOC, TOK, TGT, DSTART, LSE, GP, DROW, DQ, N, L, LB, scale,
+                        D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, NK: tl.constexpr):
+    m0 = tl.program_id(0) * BM
+    offs_m = m0 + tl.arange(0, BM)
+    offs_d = tl.arange(0, D)
+    q = tl.load(Q + offs_m[:, None] * D + offs_d[None, :])
+    starts = tl.load(DSTART + offs_m)
+    lse = tl.load(LSE + offs_m)
+    drow = tl.load(DROW + offs_m)
+    band_lo = (m0 // L) * L - L
+    lo = tl.maximum(tl.maximum(tl.load(DSTART + m0), band_lo), m0 - LB)
+    lo = (tl.maximum(lo, 0) // BN) * BN
+    dq = tl.zeros([BM, D], tl.float32)
+    for n0 in range(lo, m0 + BM, BN):
+        offs_n = n0 + tl.arange(0, BN)
+        k = tl.load(K + offs_n[:, None] * D + offs_d[None, :])
+        s = tl.dot(q, tl.trans(k)) * scale
+        valid = (offs_n[None, :] < offs_m[:, None]) & (offs_n[None, :] >= starts[:, None])
+        a = tl.where(valid, tl.exp(s - lse[:, None]), 0.0)
+        gm = tl.zeros([BM, BN], tl.float32)
+        for kk in tl.static_range(NK):
+            tok = tl.load(TOK + kk * N + offs_n)
+            tgt = tl.load(TGT + kk * N + offs_m)
+            gp = tl.load(GP + kk * N + offs_m)
+            hit = (tok[None, :] == tgt[:, None])
+            gm += tl.where(hit, gp[:, None], 0.0)
+        ds = a * (gm - drow[:, None])
+        dq += tl.dot(ds.to(k.dtype), k)
+    tl.store(DQ + offs_m[:, None] * D + offs_d[None, :], (dq * scale).to(DQ.dtype.element_ty))
+
 
 
 @triton.jit
@@ -174,6 +246,41 @@ def _copy_bwd_dk_kernel(Q, K, DOC, TOK, TGT, DEND, LSE, GP, DROW, DK, N, L, LB, 
         dk += tl.dot(tl.trans(ds.to(q.dtype)), q)
     tl.store(DK + offs_n[:, None] * D + offs_d[None, :], (dk * scale).to(DK.dtype.element_ty))
 
+@triton.jit
+def _copy_bwd_dk_kernel_fast(Q, K, DOC, TOK, TGT, DEND, LSE, GP, DROW, DK, N, L, LB, scale,
+                        D: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, NK: tl.constexpr):
+    n0 = tl.program_id(0) * BN
+    offs_n = n0 + tl.arange(0, BN)
+    offs_d = tl.arange(0, D)
+    k = tl.load(K + offs_n[:, None] * D + offs_d[None, :])
+    ends = tl.load(DEND + offs_n)
+    # queries that can see these keys: later positions of the same document, inside the band
+    # (query block qb sees keys from block qb-1 onwards, so keys of block kb are seen up to block kb+1)
+    hi = tl.minimum(tl.load(DEND + n0 + BN - 1), (n0 // L + 2) * L)
+    hi = tl.minimum(tl.minimum(hi, N), n0 + BN + LB)
+    lo = (n0 // BM) * BM
+    dk = tl.zeros([BN, D], tl.float32)
+    for m0 in range(lo, hi, BM):
+        offs_m = m0 + tl.arange(0, BM)
+        q = tl.load(Q + offs_m[:, None] * D + offs_d[None, :])
+        lse = tl.load(LSE + offs_m)
+        drow = tl.load(DROW + offs_m)
+        band_lo = (m0 // L) * L - L
+        s = tl.dot(q, tl.trans(k)) * scale
+        valid = (offs_n[None, :] < offs_m[:, None]) & (offs_m[:, None] < ends[None, :])
+        a = tl.where(valid, tl.exp(s - lse[:, None]), 0.0)
+        gm = tl.zeros([BM, BN], tl.float32)
+        for kk in tl.static_range(NK):
+            tok = tl.load(TOK + kk * N + offs_n)
+            tgt = tl.load(TGT + kk * N + offs_m)
+            gp = tl.load(GP + kk * N + offs_m)
+            hit = (tok[None, :] == tgt[:, None])
+            gm += tl.where(hit, gp[:, None], 0.0)
+        ds = a * (gm - drow[:, None])
+        dk += tl.dot(tl.trans(ds.to(q.dtype)), q)
+    tl.store(DK + offs_n[:, None] * D + offs_d[None, :], (dk * scale).to(DK.dtype.element_ty))
+
+
 
 def _copy_tiles(D, L=2048, is_dk=False):
     """BM, BN, num_warps, num_stages of the copy kernels (BN=128 ns=2 on fwd/dq, BN=64 ns=3 on dk)."""
@@ -191,12 +298,15 @@ def cplm_copy_fwd(q: Tensor, k: Tensor, s0: Tensor, doc: Tensor, tok: Tensor, tg
     N, D = q.shape
     NK = tok.shape[0]  # tok, tgt: [NK, N] (see _copy_fwd_kernel)
     BM, BN, nw, ns = _copy_tiles(D, L, is_dk=False)
+    if L == 2048 and LB == N and NK == 1 and D == 128:
+        BM, BN, nw, ns = 64, 128, 4, 3
     assert N % L == 0 and L % BM == 0 and L % BN == 0 and D in (64, 128, 256) and 1 <= NK <= 4
     q, k, s0 = q.contiguous(), k.contiguous(), s0.contiguous()
     P = torch.empty((NK, N), dtype=torch.float32, device=q.device)
     A = torch.empty(N, dtype=torch.float32, device=q.device)
     LSE = torch.empty_like(A)
-    _copy_fwd_kernel[(N // BM,)](q, k, s0, doc.contiguous(), tok.contiguous(), tgt.contiguous(), dstart.contiguous(),
+    kernel = _copy_fwd_kernel_fast if L == 2048 and LB == N and NK == 1 and D == 128 else _copy_fwd_kernel
+    kernel[(N // BM,)](q, k, s0, doc.contiguous(), tok.contiguous(), tgt.contiguous(), dstart.contiguous(),
                                  P, A, LSE, N, L, LB, D ** -0.5, D=D, BM=BM, BN=BN, NK=NK, num_warps=nw, num_stages=ns)
     return P, A, LSE
 
@@ -214,14 +324,20 @@ def cplm_copy_bwd(q: Tensor, k: Tensor, doc: Tensor, tok: Tensor, tgt: Tensor, d
     N, D = q.shape
     NK = tok.shape[0]
     BM_q, BN_q, nw_q, ns_q = _copy_tiles(D, L, is_dk=False)
+    if L == 2048 and LB == N and NK == 1 and D == 128:
+        BM_q, BN_q, nw_q, ns_q = 64, 128, 4, 2
     BM_k, BN_k, nw_k, ns_k = _copy_tiles(D, L, is_dk=True)
+    if L == 2048 and LB == N and NK == 1 and D == 128:
+        BM_k, BN_k, nw_k, ns_k = 64, 64, 4, 3
     q, k, gP, drow = q.contiguous(), k.contiguous(), gP.contiguous(), drow.contiguous()
     doc, tok, tgt, dstart, dend = (t.contiguous() for t in (doc, tok, tgt, dstart, dend))
     dq = torch.empty((N, D), dtype=q.dtype if CPLM_BF16 else torch.float32, device=q.device)
     dk = torch.empty((N, D), dtype=k.dtype if CPLM_BF16 else torch.float32, device=k.device)
-    _copy_bwd_dq_kernel[(N // BM_q,)](q, k, doc, tok, tgt, dstart, LSE, gP, drow, dq, N, L, LB, D ** -0.5,
+    kernel = _copy_bwd_dq_kernel_fast if L == 2048 and LB == N and NK == 1 and D == 128 else _copy_bwd_dq_kernel
+    kernel[(N // BM_q,)](q, k, doc, tok, tgt, dstart, LSE, gP, drow, dq, N, L, LB, D ** -0.5,
                                       D=D, BM=BM_q, BN=BN_q, NK=NK, num_warps=nw_q, num_stages=ns_q)
-    _copy_bwd_dk_kernel[(N // BN_k,)](q, k, doc, tok, tgt, dend, LSE, gP, drow, dk, N, L, LB, D ** -0.5,
+    kernel = _copy_bwd_dk_kernel_fast if L == 2048 and LB == N and NK == 1 and D == 128 else _copy_bwd_dk_kernel
+    kernel[(N // BN_k,)](q, k, doc, tok, tgt, dend, LSE, gP, drow, dk, N, L, LB, D ** -0.5,
                                       D=D, BM=BM_k, BN=BN_k, NK=NK, num_warps=nw_k, num_stages=ns_k)
     return dq, dk
 
@@ -494,7 +610,7 @@ def cplm_lut_source(src=None):
 
 def _compile_lut(vocab: int):
     _pre = CE_KERNEL_SOURCE.split('extern "C"')[0]     # the sigmoid / fp8 helpers, shared verbatim with the stock kernels
-    src = (f"\n#define CE_MINB {_ce_lut_minb(vocab)}\nconstexpr int VOCAB_SIZE = {vocab};\n"
+    src = (f"\n#define CE_ROWS_PER_CTA {1 if vocab == 50304 else CE_LUT_ROWS}\n#define CE_MINB {2 if vocab == 50304 else _ce_lut_minb(vocab)}\nconstexpr int VOCAB_SIZE = {vocab};\n"
            f"constexpr int BLOCK_SIZE = {CE_KERNEL_BLOCK_SIZE};\n" + _pre + cplm_lut_source())
     k = torch.cuda._compile_kernel(src, "cplm_ce_fwd_bwd_lut_kernel", compute_capability="90",
                                    cuda_include_dirs=CUDA_INCLUDE_DIRS, nvcc_options=["-lineinfo", "--use_fast_math"])
@@ -587,10 +703,31 @@ def stratified_cplm_lut_source():
     return s
 
 
+def compact(src,rows,fuse,alias):
+    assert not alias or rows==1
+    def sub(old,new):
+        nonlocal src
+        assert src.count(old)==1,old
+        src=src.replace(old,new)
+    if fuse:
+        sub('uint4 v4 = make_uint4(gb, gb, gb, gb);','')
+        sub('uint4 vt4 = make_uint4(gbt, gbt, gbt, gbt);','unsigned int pair = gb | (gbt << 8); uint4 v4 = make_uint4(pair,pair,pair,pair);')
+        sub('lut_gt4[tid * 8 + ((q + lane) & 7)] = vt4;','')
+        sub('const unsigned char* lut_gt_lane = (const unsigned char*)lut_gt4 + lane * 4;', 'const unsigned char* lut_gt_lane = lut_g_lane + 1;')
+        sub('uint4* lut_gt4 = (uint4*)(ce_smem + 2 * 256 * 32);','')
+    if alias:
+        sub('lut_g4 = (uint4*)(ce_smem + 256 * 32);','lut_g4 = (uint4*)(ce_smem);')
+        if not fuse:sub('lut_gt4 = (uint4*)(ce_smem + 2 * 256 * 32);','lut_gt4 = (uint4*)(ce_smem + 256 * 32);')
+    count=3-alias-fuse
+    sub('lut_sf = ce_smem + 3 * 256 * 32;',f'lut_sf = ce_smem + {count} * 256 * 32;')
+    return src,(count*256*32+256)*4
+
+_strata_body, STRATIFIED_CE_LUT_SMEM = compact(stratified_cplm_lut_source(),8,1,0)
+
 def _compile_stratified_lut(vocab: int):
     _pre = CE_KERNEL_SOURCE.split('extern "C"')[0]
-    src = (f"\n#define CE_MINB 2\nconstexpr int VOCAB_SIZE = {vocab};\n"
-           f"constexpr int BLOCK_SIZE = {CE_KERNEL_BLOCK_SIZE};\n" + _pre + stratified_cplm_lut_source())
+    src = (f"\n#define CE_ROWS_PER_CTA 8\n#define CE_MINB 3\nconstexpr int VOCAB_SIZE = {vocab};\n"
+           f"constexpr int BLOCK_SIZE = {CE_KERNEL_BLOCK_SIZE};\n" + _pre + _strata_body)
     k = torch.cuda._compile_kernel(src, "stratified_cplm_ce_fwd_bwd_lut_kernel", compute_capability="90",
                                    cuda_include_dirs=CUDA_INCLUDE_DIRS, nvcc_options=["-lineinfo", "--use_fast_math"])
     k.set_shared_memory_config(STRATIFIED_CE_LUT_SMEM)
@@ -619,7 +756,7 @@ def check_stratified_cplm_lut_matches_torch(n_rows: int = 64) -> bool:
     lw, dpcw, dasw = (torch.zeros(n_rows, device=dev) for _ in range(3))
     gw = torch.zeros((n_rows, P), dtype=torch.float8_e5m2, device=dev)
     STRATIFIED_CPLM_LUT_KERNEL(
-        (n_rows // CE_LUT_ROWS, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1),
+        (n_rows // 8, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1),
         (logits_f8.view(torch.uint8), targets, mtp, prefix, pw, lw, gw, n_rows, 1,
          SOFTCAP_A, SOFTCAP_B, SOFTCAP_C, grad_s, pc, as_, dpcw, dasw, copy_col, tail_meta),
         shared_mem=STRATIFIED_CE_LUT_SMEM,
@@ -681,7 +818,7 @@ def cplm_ce_fwd_bwd(
     args = (logits, targets, mtp_weights, prefix_targets, prefix_weight, losses, grad_input,
             n_rows, n_predict, A, B, C, grad_s, p_copy, a_sink, d_pc, d_as, copy_col)
     if n_rows % CE_LUT_ROWS == 0:
-        CPLM_LUT_KERNELS[V]((n_rows // CE_LUT_ROWS, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1), args, shared_mem=CE_LUT_SMEM)
+        CPLM_LUT_KERNELS[V]((n_rows // (1 if V == 50304 else CE_LUT_ROWS), 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1), args, shared_mem=CE_LUT_SMEM)
         return
     CPLM_CE_KERNELS[V]((n_rows, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1), args, shared_mem=V * 2)
 
@@ -693,10 +830,10 @@ def stratified_cplm_ce_fwd_bwd_lut(
     losses: Tensor, grad_input: Tensor, d_pc: Tensor, d_as: Tensor,
     n_rows: int, n_predict: int, A: float, B: float, C: float, grad_s: float,
 ) -> None:
-    assert n_rows % CE_LUT_ROWS == 0
+    assert n_rows % 8 == 0
     args = (logits, targets, mtp_weights, prefix_targets, prefix_weight, losses, grad_input,
             n_rows, n_predict, A, B, C, grad_s, p_copy, a_sink, d_pc, d_as, copy_col, tail_meta)
-    STRATIFIED_CPLM_LUT_KERNEL((n_rows // CE_LUT_ROWS, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1), args,
+    STRATIFIED_CPLM_LUT_KERNEL((n_rows // 8, 1, 1), (CE_KERNEL_BLOCK_SIZE, 1, 1), args,
                                shared_mem=STRATIFIED_CE_LUT_SMEM)
 
 

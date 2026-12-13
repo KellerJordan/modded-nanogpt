@@ -10,6 +10,7 @@ import pathlib
 from dataclasses import dataclass
 
 import torch
+from track_1_short.model import flat_vjp
 import torch.nn.functional as F
 import triton
 import triton.language as tl
@@ -69,29 +70,33 @@ class FlashAttnVarlenTruncBwd(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, cu_seqlens, max_seqlen, softmax_scale, window, window_bwd):
-        out, softmax_lse, *_ = flash_attn_interface._flash_attn_forward(
-            q, k, v,
-            None, None,  # k_new, v_new
-            None,  # qv
-            None,  # out
-            cu_seqlens, cu_seqlens,
-            None,  # cu_seqlens_k_new
-            None, None,  # seqused_q, seqused_k
-            max_seqlen, max_seqlen,
-            None, None, None,  # page_table, kv_batch_idx, leftpad_k
-            None, None, None,  # rotary_cos/sin, seqlens_rotary
-            None, None, None,  # q/k/v descale
-            softmax_scale,
-            causal=True,
-            window_size_left=window,
-            window_size_right=0,
-            attention_chunk=0,
-            softcap=0.0,
-            num_splits=1,
-            pack_gqa=None,
-            sm_margin=0,
-        )
-        ctx.save_for_backward(q, k, v, out, softmax_lse, cu_seqlens)
+        if (q.size(0)*q.size(1)//6,v.size(-1)) in flat_vjp.fw_cfg:
+            out,softmax_lse,bounds=flat_vjp.online_attention(q,k,v,cu_seqlens,max_seqlen,softmax_scale,window,window_bwd)
+        else:
+            bounds=cu_seqlens[:0]
+            out, softmax_lse, *_ = flash_attn_interface._flash_attn_forward(
+                q, k, v,
+                None, None,  # k_new, v_new
+                None,  # qv
+                None,  # out
+                cu_seqlens, cu_seqlens,
+                None,  # cu_seqlens_k_new
+                None, None,  # seqused_q, seqused_k
+                max_seqlen, max_seqlen,
+                None, None, None,  # page_table, kv_batch_idx, leftpad_k
+                None, None, None,  # rotary_cos/sin, seqlens_rotary
+                None, None, None,  # q/k/v descale
+                softmax_scale,
+                causal=True,
+                window_size_left=window,
+                window_size_right=0,
+                attention_chunk=0,
+                softcap=0.0,
+                num_splits=1,
+                pack_gqa=None,
+                sm_margin=0,
+            )
+        ctx.save_for_backward(q, k, v, out, softmax_lse, cu_seqlens, bounds)
         ctx.max_seqlen = max_seqlen
         ctx.softmax_scale = softmax_scale
         ctx.window_bwd = window_bwd
@@ -99,7 +104,11 @@ class FlashAttnVarlenTruncBwd(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout):
-        q, k, v, out, softmax_lse, cu_seqlens = ctx.saved_tensors
+        q, k, v, out, softmax_lse, cu_seqlens, bounds = ctx.saved_tensors
+        if q.size(-1)==64 and ctx.window_bwd in (128,256,384,640):
+            from track_1_short.model.flat_vjp import flat_backward
+            dq,dk,dv=flat_backward(dout,q,k,v,out,softmax_lse,cu_seqlens,ctx.max_seqlen,ctx.softmax_scale,ctx.window_bwd,bounds)
+            return dq,dk,dv,None,None,None,None,None
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         flash_attn_interface._flash_attn_backward(
             dout, q, k, v, out, softmax_lse,
@@ -207,6 +216,8 @@ class AttnArgs:
     ssmax_s: torch.Tensor | None = None
 
 
+from track_1_short.perf.kernels.selected_lt import Projection
+
 class CausalSelfAttention(nn.Module):
     """One attention layer at its own head widths. No parameters: the weights come from the GPT's banks.
 
@@ -303,7 +314,7 @@ class CausalSelfAttention(nn.Module):
         else:
             v_fa = v
         bm_size_bwd = attn_args.bm_size_bwd
-        if self.training and bm_size_bwd is not None and bm_size_bwd < bm_size:
+        if self.training and self.qk_dim==64 and bm_size_bwd in (128,256,384,640):
             y = FlashAttnVarlenTruncBwd.apply(q, k, v_fa, seqlens, max_len, yarn.attn_scale, bm_size, bm_size_bwd)
         else:
             y = flash_attn_interface.flash_attn_varlen_func(q, k, v_fa, cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
@@ -320,4 +331,6 @@ class CausalSelfAttention(nn.Module):
         y = y.contiguous().view(B, T, H * self.v_dim) # re-assemble all head outputs side by side
         # The output scale rounds to bf16 in the one product with O, with or without o_gain.
         o_scale = sa_lambdas[1] if attn_args.o_gain is None else sa_lambdas[1] * attn_args.o_gain
+        if qkv_fp8 is not None:
+            return Projection.apply(y, o_scale * o_w.type_as(y))
         return F.linear(y, o_scale * o_w.type_as(y))

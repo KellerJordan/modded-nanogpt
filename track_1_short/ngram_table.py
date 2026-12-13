@@ -307,7 +307,7 @@ class NgramTable:
         """The zeros leaf the forward adds to its looked-up rows; its gradient is the rows' gradient.
         One per step size, allocated once (the step graphs bake it)."""
         if num_tokens not in self.sinks:
-            self.sinks[num_tokens] = torch.zeros(2 * num_tokens, NGRAM_DIM, dtype=torch.bfloat16,
+            self.sinks[num_tokens] = torch.zeros(num_tokens, NGRAM_DIM, dtype=torch.bfloat16,
                                                  device=self.device, requires_grad=True)
         return self.sinks[num_tokens]
 
@@ -322,7 +322,8 @@ class NgramTable:
             per_slot = self.grad_per_slot[:self.live.num_rows]
             if not self.pending:
                 per_slot.zero_()
-            scatter_add_rows(sink_grad, slots, per_slot)
+            from track_1_short.signscatter import signed
+            signed(sink_grad,slots,self.sign_pool,self.norm_map[self.current_inputs],per_slot,(1, 256, 3, 1, 2))
             self.pending.append(None)
             return
         self.pending.append((slots, sink_grad))
@@ -332,6 +333,9 @@ class NgramTable:
         """Event, part 1: sum the cycle's gradient per cache slot and send each row's sum to its owner (async).
         The payload is the fp16 sum buffer itself: the peers' blocks are views of it, nothing is copied or cast."""
         pull = self.live
+        if self.pending_side:
+            torch.cuda.current_stream().wait_stream(self.side)
+            self.pending_side = False
         assert self.pending, "Adam event with no gradient since the last one"
         assert pull.num_rows <= self.grad_per_slot.shape[0], f"{pull.num_rows} cycle rows > gradient buffer"
         if NGRAM_PRESCATTER:  # EXACT_LEVERS=prescatter: every step of the cycle already added its gradient

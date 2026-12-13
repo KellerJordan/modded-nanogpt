@@ -680,11 +680,13 @@ def ce_fwd_bwd(
     )
 
 
+from track_1_short.perf.kernels.selected_lt import selected_mm
+
 def _ce_logit_gemm(x_f8, w_col, x_s, w_s):
     """The lm_head GEMM, emitting the raw logit as an e4m3 byte; w_col must be column-major.
     torch._scaled_mm ignores scale_result for an fp8 out_dtype, so scale_a/scale_b descale the
     accumulator and the stored byte is the round-to-nearest e4m3 logit."""
-    return torch._scaled_mm(
+    return selected_mm(
         x_f8, w_col,
         out_dtype=torch.float8_e4m3fn,
         scale_a=x_f8.new_tensor(x_s, dtype=torch.float32),
@@ -699,7 +701,7 @@ def _ce_backward_gemms(grad_input, w_f8_row, x_f8, x_s, w_s, grad_s):
     w_scale = grad_input.new_tensor(w_s, dtype=torch.float32)
     grad_scale = grad_input.new_tensor(grad_s, dtype=torch.float32)
 
-    grad_x = torch._scaled_mm(
+    grad_x = selected_mm(
         grad_input, w_f8_row.T,
         out_dtype=torch.bfloat16,
         scale_a=grad_scale,
@@ -713,7 +715,7 @@ def _ce_backward_gemms(grad_input, w_f8_row, x_f8, x_s, w_s, grad_s):
     grad_input_T = torch.empty((n_cols, n_rows), dtype=grad_input.dtype, device=grad_input.device)
     transpose_copy(grad_input, grad_input_T)  # (n_cols, n_rows) row-major; transpose_copy picks its big tile by size
 
-    grad_w = torch._scaled_mm(
+    grad_w = selected_mm(
         x_f8_T, grad_input_T.T,    # (768, n_rows) row-major @ (n_rows, n_cols) column-major view
         out_dtype=torch.bfloat16,  # bf16 wgrad: halves the grad_w write and reduce_scatter bytes
         scale_a=x_scale,

@@ -130,6 +130,10 @@ class TrainingManager():
             "moe_router", "moe_bank", "mlp_bank",
         ]
 
+        # The first replicated label launches their shared update, before the tied head.
+        self.work_order.remove("scalars")
+        self.work_order.insert(self.work_order.index("lm_head"), "scalars")
+
         self.adam_defaults = adam_defaults = dict(
             lr=0.008,
             eps=1e-10,

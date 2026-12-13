@@ -451,9 +451,11 @@ def _check_bwd_factors(factor1, factor2):
     assert ok, "the QKV backward kernel needs 16-bit factor tables that are contiguous along the head dim"
 
 
+from track_1_short.perf.kernels.selected_lt import selected_mm
+
 def _scaled_mm_bf16(a, b, scale_a, scale_b, fast_accum):
     """The one per-tensor-scaled fp8 GEMM spelling PackedFP8QKV uses, forward and backward."""
-    return torch._scaled_mm(a, b, out_dtype=torch.bfloat16, scale_a=scale_a, scale_b=scale_b, use_fast_accum=fast_accum)
+    return selected_mm(a, b, out_dtype=torch.bfloat16, scale_a=scale_a, scale_b=scale_b, use_fast_accum=fast_accum)
 
 
 class PackedFP8QKVFunction(torch.autograd.Function):

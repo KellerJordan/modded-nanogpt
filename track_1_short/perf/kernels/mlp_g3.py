@@ -61,18 +61,18 @@ if _HAVE_GLUON:
     @_gluon.jit
     def _g3_loader(a4_desc, b_desc, aux4_desc, a_smem, b_smem, aux_smem, ready, empty, aux_ready, aux_empty, M, N,
                    BM: _gl.constexpr, BN: _gl.constexpr, BK: _gl.constexpr, KT: _gl.constexpr,
-                   STAGES: _gl.constexpr, NUM_SMS: _gl.constexpr, HAS_AUX: _gl.constexpr):
+                   STAGES: _gl.constexpr, NUM_SMS: _gl.constexpr, GROUP: _gl.constexpr, HAS_AUX: _gl.constexpr):
         pid = _gl.program_id(0)
         num_pid_n = _gl.cdiv(N, BN)
         num_tiles = _gl.cdiv(M, BM) * num_pid_n
         HW: _gl.constexpr = BN // 2
         NBYTES: _gl.constexpr = BM * BK + BN * BK
-        AUX_AT: _gl.constexpr = STAGES if STAGES < KT - 1 else KT - 1
+        AUX_AT: _gl.constexpr = 9
         it = 0
         tc = 0
         for tile in range(pid, num_tiles, NUM_SMS):
-            off_m = (tile // num_pid_n) * BM
-            off_n = (tile % num_pid_n) * BN
+            off_m = (tile // (num_pid_n * GROUP) * GROUP + tile % GROUP) * BM
+            off_n = ((tile // GROUP + 1 * (tile % GROUP)) % num_pid_n) * BN
             for ki in range(KT):
                 s = it % STAGES
                 ph = (it // STAGES) & 1
@@ -193,21 +193,13 @@ if _HAVE_GLUON:
         _g3_stores(r0, r1, t0, t1, row_stage, t_stage, W)
         return _gl.reduce(mm, 2, _g3_pmax)
 
-    @_gluon.jit
-    def _g3_bwd_half(ah, rh, ps, inv_ds, row_stage, t_stage, W: _gl.constexpr):
-        # ah: [64, W] fp32 (acc*dq), rh: [64, W] e4m3 (post).  dpre = bf16(2*acc*sqrt(post*ps)) -> e5m2.
-        c = (2.0 * ah * _gl.sqrt(rh.to(_gl.float32) * ps)).to(_gl.bfloat16)
-        cf = c.to(_gl.float32)
-        x = _gl.maximum(_gl.minimum(cf * inv_ds, 57344.0), -57344.0)
-        row_stage.store(x.to(_gl.float8e5))
-        _g3_token_pairs(x, t_stage, W, 1)
-        return _gl.abs(cf)
+    from track_1_short.perf.kernels.moe_g3 import _g3_bwd_half
 
     @_gluon.jit
     def _g3_consumer(wg: _gl.constexpr, a_smem, b_smem, aux_smem, ready, empty, aux_ready, aux_empty, row_stage, t_stage,
                      row4_desc, t16_desc, dq_ptr, ps_ptr, dscale_ptr, amax_ptr, M, N,
                      BM: _gl.constexpr, BN: _gl.constexpr, BK: _gl.constexpr, KT: _gl.constexpr,
-                     STAGES: _gl.constexpr, NUM_SMS: _gl.constexpr, FORWARD: _gl.constexpr):
+                     STAGES: _gl.constexpr, NUM_SMS: _gl.constexpr, GROUP: _gl.constexpr, FORWARD: _gl.constexpr):
         pid = _gl.program_id(0)
         num_pid_n = _gl.cdiv(N, BN)
         num_tiles = _gl.cdiv(M, BM) * num_pid_n
@@ -220,13 +212,12 @@ if _HAVE_GLUON:
             scale2 = 1.0 / ps
         else:
             scale2 = 1.0 / _gl.load(dscale_ptr)
-        if FORWARD:
-            rm = _g3_rm_init(mma_layout, BN)
+        rm = _g3_rm_init(mma_layout, BN)
         it = 0
         tc = 0
         for tile in range(pid, num_tiles, NUM_SMS):
-            off_m = (tile // num_pid_n) * BM + wg * 64
-            off_n = (tile % num_pid_n) * BN
+            off_m = (tile // (num_pid_n * GROUP) * GROUP + tile % GROUP) * BM + wg * 64
+            off_n = ((tile // GROUP + 1 * (tile % GROUP)) % num_pid_n) * BN
             acc = _gl.zeros([64, BN], _gl.float32, mma_layout)
             for ki in range(KT):
                 s = it % STAGES
@@ -259,39 +250,36 @@ if _HAVE_GLUON:
                 m0 = _g3_bwd_half(a0, r0, ps, scale2, row_stage.index(wg * 2 + 0), t_stage.index(wg * 2 + 0), HW)
             _fence()
             _gl.thread_barrier()
+            _tma.async_copy_shared_to_global(t16_desc, [off_n, off_m // 2], t_stage.index(wg * 2 + 0))
             _tma.async_copy_shared_to_global(
                 row4_desc, [off_m // 16, 0, 0, off_n],
                 row_stage.index(wg * 2 + 0)._reinterpret(row4_desc.dtype, [4, 2, 8, HW], row4_desc.layout))
-            _tma.async_copy_shared_to_global(t16_desc, [off_n, off_m // 2], t_stage.index(wg * 2 + 0))
             if FORWARD:
                 m1 = _g3_fwd_half(a1, scale2, row_stage.index(wg * 2 + 1), t_stage.index(wg * 2 + 1), HW)
             else:
                 m1 = _g3_bwd_half(a1, r1, ps, scale2, row_stage.index(wg * 2 + 1), t_stage.index(wg * 2 + 1), HW)
             _fence()
             _gl.thread_barrier()
+            _tma.async_copy_shared_to_global(t16_desc, [off_n + HW, off_m // 2], t_stage.index(wg * 2 + 1))
             _tma.async_copy_shared_to_global(
                 row4_desc, [off_m // 16, 0, 0, off_n + HW],
                 row_stage.index(wg * 2 + 1)._reinterpret(row4_desc.dtype, [4, 2, 8, HW], row4_desc.layout))
-            _tma.async_copy_shared_to_global(t16_desc, [off_n + HW, off_m // 2], t_stage.index(wg * 2 + 1))
-            # amax: backward = max |dpre| of the tile, one atomic_max per warpgroup and tile.  Forward = packed (bf16x2) max of
-            # relu(c) accumulated in registers; reduced across threads and atomic_max'ed once at the end of the CTA (amax =
-            # square of that max, exact: squaring is monotonic)
-            if FORWARD:
-                rm = _g3_pmax(rm, _g3_pmax(m0, m1))
-            else:
-                _gl.atomic_max(amax_ptr, _gl.max(_gl.max(_gl.maximum(m0, m1), axis=1), axis=0))
+            # Accumulate packed maxima in registers, as in grouped G3.
+            rm = _g3_pmax(rm, _g3_pmax(m0, m1))
             tc += 1
         _tma.store_wait(0)
+        ml = _gl.max(_gl.max(rm << 16, axis=1), axis=0)
+        mh = _gl.max(_gl.max(rm & -65536, axis=1), axis=0)
+        vf = _gl.maximum(ml, mh).to(_gl.float32, bitcast=True)
         if FORWARD:
-            ml = _gl.max(_gl.max(rm << 16, axis=1), axis=0)
-            mh = _gl.max(_gl.max(rm & -65536, axis=1), axis=0)
-            vf = _gl.maximum(ml, mh).to(_gl.float32, bitcast=True)
             _gl.atomic_max(amax_ptr, vf * vf)
+        else:
+            _gl.atomic_max(amax_ptr, vf)
 
     @_gluon.jit(do_not_specialize_on_alignment=["dq_ptr", "ps_ptr", "amax_ptr", "dscale_ptr"])
     def _g3_kernel(a4_desc, b_desc, aux4_desc, row4_desc, t16_desc, dq_ptr, ps_ptr, dscale_ptr, amax_ptr, M, N,
                    BM: _gl.constexpr, BN: _gl.constexpr, BK: _gl.constexpr, KT: _gl.constexpr,
-                   STAGES: _gl.constexpr, NUM_SMS: _gl.constexpr, FORWARD: _gl.constexpr):
+                   STAGES: _gl.constexpr, NUM_SMS: _gl.constexpr, GROUP: _gl.constexpr, FORWARD: _gl.constexpr):
         HW: _gl.constexpr = BN // 2
         a_smem = _gl.allocate_shared_memory(a4_desc.dtype, [STAGES, BM, BK],
                                             _gl.NVMMASharedLayout.get_default_for([BM, BK], a4_desc.dtype))
@@ -321,12 +309,12 @@ if _HAVE_GLUON:
         _gl.warp_specialize([
             (_g3_consumer, (0, a_smem, b_smem, aux_smem, ready, empty, aux_ready, aux_empty, row_stage, t_stage,
                             row4_desc, t16_desc, dq_ptr, ps_ptr, dscale_ptr, amax_ptr, M, N,
-                            BM, BN, BK, KT, STAGES, NUM_SMS, FORWARD)),
+                            BM, BN, BK, KT, STAGES, NUM_SMS, GROUP, FORWARD)),
             (_g3_consumer, (1, a_smem, b_smem, aux_smem, ready, empty, aux_ready, aux_empty, row_stage, t_stage,
                             row4_desc, t16_desc, dq_ptr, ps_ptr, dscale_ptr, amax_ptr, M, N,
-                            BM, BN, BK, KT, STAGES, NUM_SMS, FORWARD)),
+                            BM, BN, BK, KT, STAGES, NUM_SMS, GROUP, FORWARD)),
             (_g3_loader, (a4_desc, b_desc, aux4_desc, a_smem, b_smem, aux_smem, ready, empty, aux_ready, aux_empty,
-                          M, N, BM, BN, BK, KT, STAGES, NUM_SMS, HAS_AUX)),
+                          M, N, BM, BN, BK, KT, STAGES, NUM_SMS, GROUP, HAS_AUX)),
         ], [4, 1], [232, 40])
 
     # ------------------------------------------------------------------------------------------------------------------
@@ -363,8 +351,8 @@ if _HAVE_GLUON:
                      BM: _gl.constexpr, BNP: _gl.constexpr, BK: _gl.constexpr, KT: _gl.constexpr,
                      STAGES: _gl.constexpr, QN: _gl.constexpr):
         pid = _gl.program_id(0)
-        nb = pid // QN
-        q = pid % QN
+        nb = pid % (N // BNP)
+        q = pid // (N // BNP)
         off_n = nb * BNP
         num_mb = _gl.cdiv(M, BM)
         n_items = _gl.cdiv(num_mb - q, QN)
@@ -388,8 +376,8 @@ if _HAVE_GLUON:
     def _g3pp_storer(row4_desc, t16_desc, row_stage, t_stage, stg_full, stg_free, M, N,
                      BM: _gl.constexpr, BNP: _gl.constexpr, QN: _gl.constexpr, R: _gl.constexpr):
         pid = _gl.program_id(0)
-        nb = pid // QN
-        q = pid % QN
+        nb = pid % (N // BNP)
+        q = pid // (N // BNP)
         off_n = nb * BNP
         num_mb = _gl.cdiv(M, BM)
         n_items = _gl.cdiv(num_mb - q, QN)
@@ -413,7 +401,7 @@ if _HAVE_GLUON:
                        BM: _gl.constexpr, BNP: _gl.constexpr, BK: _gl.constexpr, KT: _gl.constexpr,
                        STAGES: _gl.constexpr, QN: _gl.constexpr, R: _gl.constexpr):
         pid = _gl.program_id(0)
-        q = pid % QN
+        q = pid // (N // BNP)
         num_mb = _gl.cdiv(M, BM)
         n_items = _gl.cdiv(num_mb - q, QN)
         mma_layout: _gl.constexpr = _gl.NVMMADistributedLayout(version=[3, 0], warps_per_cta=[4, 1],
@@ -531,7 +519,7 @@ if _HAVE_GLUON:
         N = b_f8.shape[0]
         BM, BNP, BK = 128, 128, _G3PP_BK
         nblk = N // BNP
-        qn = max(1, min(_G3_NUM_SMS[0] // nblk, M // BM))          # CTAs per column block (6 with N=2816 on 132 SMs)
+        qn = min(6, M // BM)          # CTAs per column block (6 with N=2816 on 132 SMs)
         a4 = _g3_desc(_g3_perm4(a_f8), [BM // 16, 2, 8, BK], _gl.float8e4nv)
         b_d = _g3_desc(b_f8, [BNP, BK], _gl.float8e4nv)
         row4 = _g3_desc(_g3_perm4(out_row), [4, 2, 8, BNP], _gl.float8e4nv)
@@ -570,9 +558,9 @@ if _HAVE_GLUON:
             aux4 = a4                                        # unused (HAS_AUX=False)
         else:
             aux4 = _g3_desc(_g3_perm4(aux_f8), [4, 2, 8, BN // 2], _gl.float8e4nv)
-        grid = (min(_G3_NUM_SMS[0], triton.cdiv(M, BM) * triton.cdiv(N, BN)),)
+        grid = (min(132, triton.cdiv(M, BM) * triton.cdiv(N, BN)),)
         _g3_kernel[grid](a4, b_d, aux4, row4, t16, dequant, post_scale, dpre_scale, amax, M, N,
-                         BM=BM, BN=BN, BK=BK, KT=K // BK, STAGES=stages, NUM_SMS=_G3_NUM_SMS[0], FORWARD=forward,
+                         BM=BM, BN=BN, BK=BK, KT=K // BK, STAGES=stages, NUM_SMS=132, GROUP=8 if M % (BM * 8) == 0 else 1, FORWARD=forward,
                          num_warps=4)
         return out_row, out_t
 
@@ -588,11 +576,419 @@ if _HAVE_GLUON:
         return (x_f8.new_empty((x_f8.shape[0], w_f8.shape[0]), dtype=torch.float8_e4m3fn),
                 x_f8.new_empty((w_f8.shape[0], x_f8.shape[0]), dtype=torch.float8_e4m3fn))
 
+    @_gluon.jit
+    def _backping_loader(
+        a4_desc,
+        b_desc,
+        aux4,
+        aux,
+        filled,
+        freed,
+        a_smem,
+        b_smem,
+        ready,
+        empty,
+        b_ready,
+        M,
+        N,
+        BM: _gl.constexpr,
+        BNP: _gl.constexpr,
+        BK: _gl.constexpr,
+        KT: _gl.constexpr,
+        STAGES: _gl.constexpr,
+        QN: _gl.constexpr,
+    ):
+        pid = _gl.program_id(0)
+        nb = pid % (N // BNP)
+        q = pid // (N // BNP)
+        off_n = nb * BNP
+        num_mb = _gl.cdiv(M, BM)
+        n_items = _gl.cdiv(num_mb - q, QN)
+        # B panel: one k block per barrier, so the first item starts as soon as its first block arrives
+        for k in _gl.static_range(KT):
+            _mbarrier.expect(b_ready.index(k), BNP * BK)
+            _tma.async_copy_global_to_shared(b_desc, [off_n, k * BK], b_ready.index(k), b_smem.index(k))
+        it = 0
+        for j in range(n_items):
+            off_m = (q + j * QN) * BM
+            for ki in range(KT):
+                s = it % STAGES
+                ph = (it // STAGES) & 1
+                _mbarrier.wait(empty.index(s), ph ^ 1)
+                _mbarrier.expect(ready.index(s), BM * BK)
+                dst = a_smem.index(s)._reinterpret(a4_desc.dtype, [BM // 16, 2, 8, BK], a4_desc.layout)
+                _tma.async_copy_global_to_shared(a4_desc, [off_m // 16, 0, 0, ki * BK], ready.index(s), dst)
+                it += 1
+                if ki == 3:
+                    slot = j % 2
+                    _mbarrier.wait(freed.index(slot), ((j // 2) & 1) ^ 1)
+                    _mbarrier.expect(filled.index(slot), BM * BNP)
+                    for h in _gl.static_range(2):
+                        target = aux.index(2 * slot + h)._reinterpret(aux4.dtype, [4, 2, 8, BNP], aux4.layout)
+                        _tma.async_copy_global_to_shared(
+                            aux4, [(off_m + 64 * h) // 16, 0, 0, off_n], filled.index(slot), target
+                        )
+
+    @_gluon.jit
+    def _backping_storer(
+        row4_desc,
+        t16_desc,
+        row_stage,
+        t_stage,
+        stg_full,
+        stg_free,
+        M,
+        N,
+        BM: _gl.constexpr,
+        BNP: _gl.constexpr,
+        QN: _gl.constexpr,
+        R: _gl.constexpr,
+    ):
+        pid = _gl.program_id(0)
+        nb = pid % (N // BNP)
+        q = pid // (N // BNP)
+        off_n = nb * BNP
+        num_mb = _gl.cdiv(M, BM)
+        n_items = _gl.cdiv(num_mb - q, QN)
+        n = 0
+        for j in range(n_items):
+            off_m = (q + j * QN) * BM
+            for h in _gl.static_range(2):
+                slot = n % R
+                _mbarrier.wait(stg_full.index(slot), (n // R) & 1)
+                _tma.async_copy_shared_to_global(
+                    row4_desc,
+                    [(off_m + 64 * h) // 16, 0, 0, off_n],
+                    row_stage.index(slot)._reinterpret(row4_desc.dtype, [4, 2, 8, BNP], row4_desc.layout),
+                )
+                _tma.async_copy_shared_to_global(t16_desc, [off_n, (off_m + 64 * h) // 2], t_stage.index(slot))
+                _tma.store_wait(0)
+                _mbarrier.arrive(stg_free.index(slot))
+                n += 1
+
+    @_gluon.jit
+    def _backping_consumer(
+        wg: _gl.constexpr,
+        a_smem,
+        b_smem,
+        ready,
+        empty,
+        b_ready,
+        ord_bars,
+        row_stage,
+        t_stage,
+        stg_full,
+        stg_free,
+        aux,
+        filled,
+        freed,
+        ds_ptr,
+        dq_ptr,
+        ps_ptr,
+        amax_ptr,
+        M,
+        N,
+        BM: _gl.constexpr,
+        BNP: _gl.constexpr,
+        BK: _gl.constexpr,
+        KT: _gl.constexpr,
+        STAGES: _gl.constexpr,
+        QN: _gl.constexpr,
+        R: _gl.constexpr,
+    ):
+        pid = _gl.program_id(0)
+        q = pid // (N // BNP)
+        num_mb = _gl.cdiv(M, BM)
+        n_items = _gl.cdiv(num_mb - q, QN)
+        mma_layout: _gl.constexpr = _gl.NVMMADistributedLayout(
+            version=[3, 0], warps_per_cta=[4, 1], instr_shape=[16, BNP, 32]
+        )
+        dq = _gl.load(dq_ptr)
+        ps = _gl.load(ps_ptr)
+        scale2 = 1.0 / _gl.load(ds_ptr)
+        rm = _g3pp_rm_init(mma_layout, BNP)
+        cnt = 0
+        for j in range(wg, n_items, 2):
+            it = j * KT
+            # strict alternation of the mainloop: item j starts after the other warpgroup has issued the last wgmma of item j-1
+            if wg == 0:
+                if cnt > 0:
+                    _mbarrier.wait(ord_bars.index(1), (cnt - 1) & 1)
+            else:
+                _mbarrier.wait(ord_bars.index(0), cnt & 1)
+            acc0 = _gl.zeros([64, BNP], _gl.float32, mma_layout)
+            acc1 = _gl.zeros([64, BNP], _gl.float32, mma_layout)
+            for ki in _gl.static_range(KT):
+                s = (it + ki) % STAGES
+                ph = ((it + ki) // STAGES) & 1
+                _mbarrier.wait(ready.index(s), ph)
+                _mbarrier.wait(b_ready.index(ki), 0)
+                a_s = a_smem.index(s)
+                b_t = b_smem.index(ki).permute((1, 0))
+                acc0 = _wgmma(a_s.slice(0, 64, dim=0), b_t, acc0, use_acc=(ki > 0), is_async=True)
+                acc1 = _wgmma(a_s.slice(64, 64, dim=0), b_t, acc1, use_acc=(ki > 0), is_async=True)
+                acc0, acc1 = _wgmma_wait(num_outstanding=2, deps=(acc0, acc1))
+                if ki > 0:
+                    _mbarrier.arrive(empty.index((it + ki - 1) % STAGES))
+            _mbarrier.arrive(ord_bars.index(wg))
+            acc0, acc1 = _wgmma_wait(num_outstanding=0, deps=(acc0, acc1))
+            _mbarrier.arrive(empty.index((it + KT - 1) % STAGES))
+            # epilogue: half an item (64 tokens) at a time into slot n = 2j + h of the staging ring; the storer issues the TMA stores
+            _mbarrier.wait(filled.index(wg), cnt & 1)
+            raw0 = aux.index(2 * wg).load(mma_layout)
+            raw1 = aux.index(2 * wg + 1).load(mma_layout)
+            _gl.thread_barrier()
+            _mbarrier.arrive(freed.index(wg))
+            acc0 = acc0 * dq
+            acc1 = acc1 * dq
+            # The staging-ring slots are taken IN ORDER of n (item j-1 of the other warpgroup before item j): stg_free's parity
+            # check only distinguishes 2 phases and is valid only for in-order acquisitions; otherwise, with few slots and a
+            # late storer, a warpgroup could move on to a slot still in use (wrong outputs or a hang).  ord_bars[2 + wg] =
+            # "wg has acquired both slots of its item".
+            if j >= 1:
+                _mbarrier.wait(ord_bars.index(3 - wg), ((j - 1) // 2) & 1)
+            n0 = 2 * j
+            slot0 = n0 % R
+            _mbarrier.wait(stg_free.index(slot0), ((n0 // R) & 1) ^ 1)
+            m0 = _g3_bwd_half(acc0, raw0, ps, scale2, row_stage.index(slot0), t_stage.index(slot0), BNP)
+            _fence()
+            _gl.thread_barrier()
+            _mbarrier.arrive(stg_full.index(slot0))
+            n1 = n0 + 1
+            slot1 = n1 % R
+            _mbarrier.wait(stg_free.index(slot1), ((n1 // R) & 1) ^ 1)
+            _mbarrier.arrive(ord_bars.index(2 + wg))
+            m1 = _g3_bwd_half(acc1, raw1, ps, scale2, row_stage.index(slot1), t_stage.index(slot1), BNP)
+            _fence()
+            _gl.thread_barrier()
+            _mbarrier.arrive(stg_full.index(slot1))
+            # amax: packed (bf16x2) max of relu(c) in registers, a single atomic_max at the end of the CTA (amax = square of
+            # that max, exact: squaring is monotonic)
+            rm = _g3_pmax(rm, _g3_pmax(m0, m1))
+            cnt += 1
+        ml = _gl.max(_gl.max(rm << 16, axis=1), axis=0)
+        mh = _gl.max(_gl.max(rm & -65536, axis=1), axis=0)
+        vf = _gl.maximum(ml, mh).to(_gl.float32, bitcast=True)
+        _gl.atomic_max(amax_ptr, vf)
+
+    @_gluon.jit(do_not_specialize_on_alignment=["dq_ptr", "ps_ptr", "amax_ptr"])
+    def _backping_kernel(
+        a4_desc,
+        b_desc,
+        aux4,
+        ds_ptr,
+        row4_desc,
+        t16_desc,
+        dq_ptr,
+        ps_ptr,
+        amax_ptr,
+        M,
+        N,
+        BM: _gl.constexpr,
+        BNP: _gl.constexpr,
+        BK: _gl.constexpr,
+        KT: _gl.constexpr,
+        STAGES: _gl.constexpr,
+        QN: _gl.constexpr,
+        R: _gl.constexpr,
+    ):
+        a_smem = _gl.allocate_shared_memory(
+            a4_desc.dtype, [STAGES, BM, BK], _gl.NVMMASharedLayout.get_default_for([BM, BK], a4_desc.dtype)
+        )
+        b_smem = _gl.allocate_shared_memory(b_desc.dtype, [KT, BNP, BK], b_desc.layout)
+        OUT_DT: _gl.constexpr = _gl.float8e5
+        aux = _gl.allocate_shared_memory(
+            _gl.float8e4nv, [4, 64, BNP], _gl.NVMMASharedLayout.get_default_for([64, BNP], _gl.float8e4nv)
+        )
+        filled = _gl.allocate_shared_memory(_gl.int64, [2, 1], _mbarrier.MBarrierLayout())
+        freed = _gl.allocate_shared_memory(_gl.int64, [2, 1], _mbarrier.MBarrierLayout())
+        for h in _gl.static_range(2):
+            _mbarrier.init(filled.index(h), count=1)
+            _mbarrier.init(freed.index(h), count=1)
+        row_stage = _gl.allocate_shared_memory(
+            OUT_DT, [R, 64, BNP], _gl.NVMMASharedLayout.get_default_for([64, BNP], OUT_DT)
+        )
+        t_stage = _gl.allocate_shared_memory(t16_desc.dtype, [R, BNP, 32], t16_desc.layout)
+        ready = _gl.allocate_shared_memory(_gl.int64, [STAGES, 1], _mbarrier.MBarrierLayout())
+        empty = _gl.allocate_shared_memory(_gl.int64, [STAGES, 1], _mbarrier.MBarrierLayout())
+        b_ready = _gl.allocate_shared_memory(_gl.int64, [KT, 1], _mbarrier.MBarrierLayout())
+        ord_bars = _gl.allocate_shared_memory(_gl.int64, [4, 1], _mbarrier.MBarrierLayout())
+        stg_full = _gl.allocate_shared_memory(_gl.int64, [R, 1], _mbarrier.MBarrierLayout())
+        stg_free = _gl.allocate_shared_memory(_gl.int64, [R, 1], _mbarrier.MBarrierLayout())
+        for i in _gl.static_range(STAGES):
+            _mbarrier.init(ready.index(i), count=1)
+            _mbarrier.init(empty.index(i), count=1)
+        for i in _gl.static_range(KT):
+            _mbarrier.init(b_ready.index(i), count=1)
+        for i in _gl.static_range(4):
+            _mbarrier.init(ord_bars.index(i), count=1)
+        for i in _gl.static_range(R):
+            _mbarrier.init(stg_full.index(i), count=1)
+            _mbarrier.init(stg_free.index(i), count=1)
+        _gl.warp_specialize(
+            [
+                (
+                    _backping_consumer,
+                    (
+                        0,
+                        a_smem,
+                        b_smem,
+                        ready,
+                        empty,
+                        b_ready,
+                        ord_bars,
+                        row_stage,
+                        t_stage,
+                        stg_full,
+                        stg_free,
+                        aux,
+                        filled,
+                        freed,
+                        ds_ptr,
+                        dq_ptr,
+                        ps_ptr,
+                        amax_ptr,
+                        M,
+                        N,
+                        BM,
+                        BNP,
+                        BK,
+                        KT,
+                        STAGES,
+                        QN,
+                        R,
+                    ),
+                ),
+                (
+                    _backping_consumer,
+                    (
+                        1,
+                        a_smem,
+                        b_smem,
+                        ready,
+                        empty,
+                        b_ready,
+                        ord_bars,
+                        row_stage,
+                        t_stage,
+                        stg_full,
+                        stg_free,
+                        aux,
+                        filled,
+                        freed,
+                        ds_ptr,
+                        dq_ptr,
+                        ps_ptr,
+                        amax_ptr,
+                        M,
+                        N,
+                        BM,
+                        BNP,
+                        BK,
+                        KT,
+                        STAGES,
+                        QN,
+                        R,
+                    ),
+                ),
+                (
+                    _backping_loader,
+                    (
+                        a4_desc,
+                        b_desc,
+                        aux4,
+                        aux,
+                        filled,
+                        freed,
+                        a_smem,
+                        b_smem,
+                        ready,
+                        empty,
+                        b_ready,
+                        M,
+                        N,
+                        BM,
+                        BNP,
+                        BK,
+                        KT,
+                        STAGES,
+                        QN,
+                    ),
+                ),
+                (_backping_storer, (row4_desc, t16_desc, row_stage, t_stage, stg_full, stg_free, M, N, BM, BNP, QN, R)),
+            ],
+            [4, 1, 1],
+            [232, 40, 40],
+        )
+
+    def _backping_ok(M, N, K):
+        """Shapes G3PP covers: B panel [128, K] in smem (K <= 768), rows in items of 128, columns in blocks of 128 with at
+        least one block per available SM."""
+        return (
+            M % 128 == 0
+            and N % 128 == 0
+            and K % _G3PP_BK == 0
+            and K // _G3PP_BK <= 768 // _G3PP_BK
+            and 0 < N // 128 <= _G3_NUM_SMS[0]
+        )
+
+    def _backping_launch(a_f8, b_f8, aux_f8, dequant, post_scale, dpre_scale, amax, out_row, out_t):
+        M, K = a_f8.shape
+        N = b_f8.shape[0]
+        BM, BNP, BK = 128, 128, 128
+        nblk = N // BNP
+        qn = min(6, M // BM)  # CTAs per column block (6 with N=2816 on 132 SMs)
+        a4 = _g3_desc(_g3_perm4(a_f8), [BM // 16, 2, 8, BK], _gl.float8e5)
+        b_d = _g3_desc(b_f8, [BNP, BK], _gl.float8e4nv)
+        row4 = _g3_desc(_g3_perm4(out_row), [4, 2, 8, BNP], _gl.float8e5)
+        aux4 = _g3_desc(_g3_perm4(aux_f8), [4, 2, 8, BNP], _gl.float8e4nv)
+        t16 = _g3_desc(out_t.view(torch.int16), [BNP, 32], _gl.int16)
+        _backping_kernel[(nblk * qn,)](
+            a4,
+            b_d,
+            aux4,
+            dpre_scale,
+            row4,
+            t16,
+            dequant,
+            post_scale,
+            amax,
+            M,
+            N,
+            BM=BM,
+            BNP=BNP,
+            BK=BK,
+            KT=K // BK,
+            STAGES=4,
+            QN=qn,
+            R=2,
+            num_warps=4,
+        )
+        return out_row, out_t
+
+    _backping_cfg = (128, 2, 4, 6, 3, 0)
+    _backping_checked=set()
     @torch.library.custom_op("nanogpt::lrs_g3_bwd", mutates_args=("dpre_amax",))
     def _g3_bwd_op(g_f8: torch.Tensor, w2_f8: torch.Tensor, aux_f8: torch.Tensor, dequant: torch.Tensor,
                    post_scale: torch.Tensor, dpre_scale: torch.Tensor,
                    dpre_amax: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return _g3_launch(False, g_f8, w2_f8, aux_f8, dequant, post_scale, dpre_scale, dpre_amax)
+        import os
+        m,k=g_f8.shape;n=w2_f8.shape[0]
+        args=(g_f8,w2_f8,aux_f8,dequant,post_scale,dpre_scale)
+        if (k,n)!=(768,2816) or m not in (16384,32768,40960,49152):
+            return _g3_launch(False,*args,dpre_amax)
+        if m not in _backping_checked:
+            assert not torch.cuda.is_current_stream_capturing()
+            refmax=dpre_amax.clone()
+            ref=_g3_launch(False,*args,refmax)
+        row=g_f8.new_empty((m,n));col=g_f8.new_empty((n,m))
+        out=_backping_launch(*args,dpre_amax,row,col)
+        if m not in _backping_checked:
+            assert all(torch.equal(x.view(torch.uint8),y.view(torch.uint8)) for x,y in zip(ref,out))
+            assert torch.equal(refmax,dpre_amax) and bool(torch.isfinite(refmax).all())
+            os.write(1,f'[backping check] {g_f8.device.index} {m} True\n'.encode())
+            _backping_checked.add(m)
+        return out
 
     @_g3_bwd_op.register_fake
     def _(g_f8, w2_f8, aux_f8, dequant, post_scale, dpre_scale, dpre_amax):
@@ -606,7 +1002,7 @@ _G3_NUM_SMS = [132]
 # _g3pp_selfcheck (eager), read-only under compile.  BK = 128 (16 KB stages: fewer barriers per MAC), R = 3 half-item
 # staging slots, 5 stages in the A ring (smem 224 KB).
 _G3_PP = [1]
-_G3PP_BK, _G3PP_R, _G3PP_STAGES = 128, 3, 5
+_G3PP_BK, _G3PP_R, _G3PP_STAGES = 128, 2, 5
 _g3_ok = [False]
 # Public status of the Gluon path, final once prime_stage_cache() has run (it runs before torch.compile):
 #   G3_ACTIVE / G3PP_ACTIVE: the fp8 MLP GEMMs run the Gluon kernels / their ping-pong forward variant;
