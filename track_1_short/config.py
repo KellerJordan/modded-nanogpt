@@ -22,8 +22,9 @@ class Hyperparameters:
     # batch sizes
     val_batch_size: int = 4 * 64 * 1024 * 8
     # schedule: the base step count of the main stages (SCHEDULE_GROWTH_STEPS are added on top), then
-    # the extension stage. The override is for step-count sweeps (record #360's KX_STEPS).
-    num_scheduled_iterations: int = int(os.environ.get("NUM_SCHEDULED_ITERATIONS", "1122"))
+    # the extension stage. The override is for step-count sweeps (record #360's KX_STEPS). 1122 in record
+    # #360; the window schedule reaches the same loss in 19 fewer steps.
+    num_scheduled_iterations: int = int(os.environ.get("NUM_SCHEDULED_ITERATIONS", "1103"))
     num_extension_iterations: int = 20
     # evaluation and logging
     run_id: str = f"{uuid.uuid4()}"
@@ -86,6 +87,19 @@ TRAINING_STAGES = [
     # extension stage at batch 8: wall-matched, ~18 steps at batch 8 cost what 7 do at batch 24
     TrainingStage(train_max_seq_len=3072, batch_size=8 * 2048 * 8, window_sizes=(6, 13), lr_mul=1.0,  # lr_mul is not used (lr sits at the floor)
                   mtp_weights_start=[1.0], mtp_weights_end=[1.0], prefix_weights=(0.0,)),
+]
+# Attention-window schedule, decoupled from the stage table above (whose window_sizes it replaces):
+# (start as a fraction of the total steps, ws_short, ws_long) in BLOCK_SIZE units. ws_long comes from
+# the compute-optimal sequence-length rule (see the record README); ws_short = min(6, round(0.46 ws_long)).
+# A window change must grow ws_long (YaRN rescales there). None keeps each stage's own window_sizes.
+WINDOW_SCHEDULE = [
+    (0.0,    1, 3),
+    (0.268,  2, 4),
+    (0.4338, 2, 5),
+    (0.6189, 3, 7),
+    (0.7596, 4, 9),
+    (0.8015, 6, 13),  # intermediate ramp: a direct 9 -> 20 jump diverged
+    (0.8191, 6, 20),  # train the last ~18% at the validation window (WS_POST_YARN_EXT)
 ]
 assert VIRTUAL_SEQ_CAP % BLOCK_SIZE == 0
 assert any(s.train_max_seq_len > VIRTUAL_SEQ_CAP for s in TRAINING_STAGES), "VIRTUAL_SEQ_CAP would be inert"

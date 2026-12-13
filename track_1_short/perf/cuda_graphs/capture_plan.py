@@ -31,7 +31,7 @@ from track_1_short.data import cu_seqlens_rows
 
 # Untimed warmup steps allowed (record #360's _CF_MAX). The count is printed every run; a schedule
 # edit that grows the warmup past this fails at startup instead of silently lengthening it.
-WARMUP_STEP_BUDGET = 40
+WARMUP_STEP_BUDGET = 48  # 40 in record #360; the window schedule's extra transitions need 44
 
 
 class StepGraphKey(NamedTuple):
@@ -55,8 +55,8 @@ def step_graph_key(schedule, candidate_counts: list[int], step: int, world_size:
         cu_seqlens_rows=cu_seqlens_rows(tokens),
         mtp_targets=len(stage.mtp_weights_start),
         candidates=candidate_counts[step],
-        ws_short=stage.window_sizes[0] * BLOCK_SIZE,
-        ws_long=stage.window_sizes[1] * BLOCK_SIZE,
+        ws_short=schedule.window_sizes(step)[0] * BLOCK_SIZE,
+        ws_long=schedule.window_sizes(step)[1] * BLOCK_SIZE,
         max_seq_len=min(stage.train_max_seq_len, VIRTUAL_SEQ_CAP),
     )
 
