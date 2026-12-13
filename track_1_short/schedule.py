@@ -3,7 +3,7 @@ from itertools import accumulate, pairwise
 
 import torch
 
-from track_1_short.config import SCHEDULE_GROWTH_STAGE, SCHEDULE_GROWTH_STEPS, TrainingStage
+from track_1_short.config import SCHEDULE_GROWTH_STAGE, SCHEDULE_GROWTH_STEPS, WINDOW_SCHEDULE, TrainingStage
 
 # The lr cooldown decays linearly to this absolute multiplier (record #360's code; its README says 0.20).
 LR_FLOOR = 0.30
@@ -42,6 +42,19 @@ class TrainingSchedule:
         # Split embed at specified stage (ensure odd step for Adam)
         self.split_step = self.boundaries[split_embed_stage][0] | 1
 
+        # Window schedule: per-step (ws_short, ws_long); a change must grow ws_long (YaRN rescales there).
+        if WINDOW_SCHEDULE is None:
+            self.windows = [self.lookup(step)[0].window_sizes for step in range(self.total_steps + 1)]
+        else:
+            starts = [round(f * self.total_steps) for f, _, _ in WINDOW_SCHEDULE]
+            assert starts[0] == 0 and starts == sorted(starts)
+            self.windows = []
+            for step in range(self.total_steps + 1):
+                i = max(j for j, st in enumerate(starts) if st <= step)
+                self.windows.append(tuple(WINDOW_SCHEDULE[i][1:]))
+        for a, b in pairwise(self.windows):
+            assert a == b or b[1] > a[1], f"window change {a}->{b} must grow ws_long"
+
         # Precompute MTP weights and prefix-prediction weights for all steps
         self.mtp_weights = []
         self.prefix_weights = []
@@ -58,6 +71,12 @@ class TrainingSchedule:
                 t = (step - start) / (end - start)
                 return self.stages[i], t
         return self.stages[-1], 1.0
+
+    def window_sizes(self, step: int) -> tuple[int, int]:
+        return self.windows[min(step, self.total_steps)]
+
+    def window_change_steps(self) -> list[int]:
+        return [s for s in range(1, self.total_steps) if self.windows[s] != self.windows[s - 1]]
 
     def prefix_weight(self, step: int) -> float:
         stage, t = self.lookup(step)
