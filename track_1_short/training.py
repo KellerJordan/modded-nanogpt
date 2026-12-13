@@ -216,12 +216,12 @@ class TrainingManager():
         return step % 2 == 1
 
     def get_transition_steps(self):
-        return [start for start, _ in self.schedule.boundaries[1:]]
+        return sorted({start for start, _ in self.schedule.boundaries[1:]} | set(self.schedule.window_change_steps()))
 
     def advance_schedule(self, step: int):
         stage, _ = self.schedule.lookup(step)
         old_ws_short = self.ws_short
-        self.ws_short, new_ws_long = stage.window_sizes
+        self.ws_short, new_ws_long = self.schedule.window_sizes(step)
         if new_ws_long != self.ws_long:
             # Each rotary table follows the window its layers attend over (record #360; the window
             # sizes only change together, at the ws_long changes).
@@ -234,7 +234,7 @@ class TrainingManager():
         self.train_max_seq_len = stage.train_max_seq_len
         self.ws_long = new_ws_long
         self.ws_paired = paired_window_tokens(stage, self.ws_short)
-        self.ws_short_bwd = short_bwd_window_tokens(stage)
+        self.ws_short_bwd = short_bwd_window_tokens(stage, self.ws_short)
         self.mtp_weights = self.schedule.mtp_weights[step]
         self.prefix_weight = self.schedule.prefix_weights[step]
 
@@ -284,9 +284,9 @@ class TrainingManager():
         self.optimizer.reset()
 
         stage, _ = self.schedule.lookup(0)
-        self.ws_short, self.ws_long = stage.window_sizes
+        self.ws_short, self.ws_long = self.schedule.window_sizes(0)
         self.ws_paired = paired_window_tokens(stage, self.ws_short)
-        self.ws_short_bwd = short_bwd_window_tokens(stage)
+        self.ws_short_bwd = short_bwd_window_tokens(stage, self.ws_short)
         self.train_max_seq_len = stage.train_max_seq_len
         for yarn in (self.model.yarn, self.model.yarn_paired_head, self.model.yarn_wide):
             yarn.reset()

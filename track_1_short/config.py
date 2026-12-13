@@ -52,11 +52,14 @@ class TrainingStage:
     bwd_window_short: int | None = None
 
 
-def short_bwd_window_tokens(stage: TrainingStage) -> int:
-    ws_short = stage.window_sizes[0]
+def short_bwd_window_tokens(stage: TrainingStage, ws_short: int | None = None) -> int:
+    """Short layers' backward window. ws_short is the live short window in blocks (the window schedule's);
+    the stage's truncated window applies when it is the smaller of the two."""
+    if ws_short is None:
+        ws_short = stage.window_sizes[0]
     if stage.bwd_window_short is not None:
-        assert 1 <= stage.bwd_window_short <= ws_short, stage
-        ws_short = stage.bwd_window_short
+        assert stage.bwd_window_short >= 1, stage
+        ws_short = min(ws_short, stage.bwd_window_short)
     return ws_short * BLOCK_SIZE
 
 
@@ -118,5 +121,18 @@ def paired_window_tokens(stage: TrainingStage, ws_short: int) -> int:
     return min(ws_short * BLOCK_SIZE, 2 * reach)
 
 
+# Attention-window schedule, decoupled from the stage table above (whose window_sizes it replaces):
+# (start as a fraction of the total steps, ws_short, ws_long) in BLOCK_SIZE units. ws_long comes from
+# the compute-optimal sequence-length rule (see the record README); ws_short = min(6, round(0.46 ws_long)).
+# A window change must grow ws_long (YaRN rescales there). None keeps each stage's own window_sizes.
+WINDOW_SCHEDULE = [
+    (0.0,    1, 3),
+    (0.268,  2, 4),
+    (0.4338, 2, 5),
+    (0.6189, 3, 7),
+    (0.7596, 4, 9),
+    (0.8015, 6, 13),  # intermediate ramp: a direct 9 -> 20 jump diverged
+    (0.8191, 6, 20),  # train the last ~18% at the validation window (WS_POST_YARN_EXT)
+]
 assert VIRTUAL_SEQ_CAP % BLOCK_SIZE == 0
 assert any(s.train_max_seq_len > VIRTUAL_SEQ_CAP for s in TRAINING_STAGES), "VIRTUAL_SEQ_CAP would be inert"
