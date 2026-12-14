@@ -54,6 +54,7 @@ from torch import nn
 from track_1_short.canonical_mask import BackgroundCanonicalMask
 from track_1_short.config import (
     LR_COOLDOWN_FRAC,
+    PAIRED_REACH_STAGES,
     SPLIT_EMBED_STAGE,
     TRAINING_STAGES,
     WS_POST_YARN_EXT,
@@ -251,6 +252,7 @@ def main():
     )
     model.cast_matrix_weights_bf16()
     # The effective configuration (everything but the step count and the seed is fixed in the code).
+    print0(f"[config] paired-head reach by stage (tokens): {PAIRED_REACH_STAGES}", console=True)
     growth_steps = training_schedule.total_steps - args.num_scheduled_iterations - args.num_extension_iterations
     print0(f"[config] steps {args.num_scheduled_iterations} scheduled + {growth_steps} growth + "
            f"{args.num_extension_iterations} extension = {training_schedule.total_steps}; "

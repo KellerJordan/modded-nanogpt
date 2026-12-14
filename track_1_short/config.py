@@ -108,5 +108,15 @@ TRAINING_STAGES = [
     TrainingStage(train_max_seq_len=3072, batch_size=8 * 2048 * 8, window_sizes=(6, 13), lr_mul=1.0,  # lr_mul is not used (lr sits at the floor)
                   mtp_weights_start=[1.0], mtp_weights_end=[1.0], prefix_weights=(0.0,)),
 ]
+# Paired heads interleave two positions per token. Only their attention window is capped.
+PAIRED_REACH_STAGES = (64, 64, 64, 128, 128)
+assert len(PAIRED_REACH_STAGES) == len(TRAINING_STAGES)
+
+
+def paired_window_tokens(stage: TrainingStage, ws_short: int) -> int:
+    reach = PAIRED_REACH_STAGES[TRAINING_STAGES.index(stage)]
+    return min(ws_short * BLOCK_SIZE, 2 * reach)
+
+
 assert VIRTUAL_SEQ_CAP % BLOCK_SIZE == 0
 assert any(s.train_max_seq_len > VIRTUAL_SEQ_CAP for s in TRAINING_STAGES), "VIRTUAL_SEQ_CAP would be inert"
