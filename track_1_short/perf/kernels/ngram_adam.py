@@ -10,7 +10,7 @@ in rank order):
         for e in entries: g = bf16(g + bf16(payload[e]))   # a sequential bf16 chain, rounded after every add
     v[r] *= beta2 for the events r missed                     # replayed lazily, see below
     v[r] = v[r] * beta2 + g.square().mean() * sq_mul
-    update = g * grad_mul / (sqrt(v[r]) + eps) * step_size
+    update = g * grad_mul / (sqrt(v[r]) + eps) * eff_step   # step_size adjusted for row hits
     update += where(update * p > 0, p * decay, 0)             # cautious weight decay
     p[r] -= update
 
@@ -35,7 +35,8 @@ Why it looks like this:
 
 Invariants: rows index this rank's shard (int32); the 1/world average of the merged gradient is folded into
 grad_mul (and its square into sq_mul); beta2_history[e] holds event e's beta2 for every event 1..current
-(rows start at event 0).
+(rows start at event 0). The same int32 stores the last event in the low 16 bits and the number of
+updates to the row in the high 15 bits. Replaying a decay advances only the event.
 
 Provenance: record #360 (ANVIL2): bigram_kernels.py `_bgadam_rows_kernel_b0` / `bgadam_rows_launch` (lazy
 replay). The deterministic merge is this trainer's: #360 scatters into a dense 16.2 GB [V/world, 768]
@@ -48,10 +49,10 @@ import triton.language as tl
 
 # `num_entries` / `num_own` / `event` change every event: without do_not_specialize, Triton would compile a
 # variant per value class (== 1, divisible by 16) the first time one appears, possibly on the clock.
-@triton.jit(do_not_specialize=["num_entries", "num_own", "event"])
+@triton.jit(do_not_specialize=["num_entries", "num_own", "event", "hit_bias", "hit_damp", "global_bc"])
 def _merge_adam_kernel(P, V, LAST_EVENT, BETA2_HISTORY, OWN, RECV, SORTED_ROWS, ORDER,
                        num_entries, num_own, event, beta2, eps, step_size, decay, grad_mul, sq_mul,
-                       D: tl.constexpr, BLOCK: tl.constexpr):
+                       hit_bias, hit_damp, global_bc, D: tl.constexpr, BLOCK: tl.constexpr):
     """One program per entry; only the first entry of each run of equal rows does the work: it sums the
     run in source order and applies this event's update to the row."""
     pid = tl.program_id(0)
@@ -73,7 +74,9 @@ def _merge_adam_kernel(P, V, LAST_EVENT, BETA2_HISTORY, OWN, RECV, SORTED_ROWS, 
             j += 1
             go = (j < num_entries) & (tl.load(SORTED_ROWS + tl.minimum(j, num_entries - 1)) == row)
         row64 = row.to(tl.int64)
-        last = tl.load(LAST_EVENT + row)
+        meta = tl.load(LAST_EVENT + row)
+        last = meta & 0xFFFF
+        hits = tl.minimum((meta >> 16) + 1, 32767)
         v = tl.load(V + row64)
         # the decays of events last+1 .. event-1; this event's own is part of the update below
         for i in range(event - 1 - last):
@@ -82,12 +85,18 @@ def _merge_adam_kernel(P, V, LAST_EVENT, BETA2_HISTORY, OWN, RECV, SORTED_ROWS, 
         m = acc * grad_mul
         # The row's mean square (masked lanes hold 0 and add nothing).
         v = v * beta2 + (tl.sum(acc * acc, axis=0) / D) * sq_mul
-        u = (m / (tl.sqrt(v) + eps)) * step_size
+        eff_step = step_size
+        if hit_bias > 0.0:
+            row_bc = tl.sqrt(tl.maximum(1.0 - tl.exp(hits.to(tl.float32) * tl.log(beta2)), 1e-6))
+            eff_step = step_size * ((1.0 - hit_bias) + hit_bias * (row_bc / global_bc))
+        if hit_damp > 0.0:
+            eff_step = eff_step * (hits.to(tl.float32) / (hits.to(tl.float32) + hit_damp))
+        u = (m / (tl.sqrt(v) + eps)) * eff_step
         u = u + tl.where((u * p) > 0, p * decay, 0.0)
         p = p - u
         tl.store(V + row64, v)
         tl.store(P + (row64 * D + offs), p.to(P.dtype.element_ty), mask=mask)
-        tl.store(LAST_EVENT + row, event)
+        tl.store(LAST_EVENT + row, (hits << 16) | event)
 
 
 @triton.jit(do_not_specialize=["event"])
@@ -95,18 +104,20 @@ def _replay_rows_kernel(V, LAST_EVENT, BETA2_HISTORY, ROWS, event):
     """One program per row (rows must not repeat): replay the row's second moment up to `event`."""
     pid = tl.program_id(0)
     row = tl.load(ROWS + pid)
-    last = tl.load(LAST_EVENT + row)
+    meta = tl.load(LAST_EVENT + row)
+    last = meta & 0xFFFF
     v = tl.load(V + row.to(tl.int64))
     for i in range(event - last):
         v = v * tl.load(BETA2_HISTORY + (last + 1 + i))
     tl.store(V + row.to(tl.int64), v)
-    tl.store(LAST_EVENT + row, event)
+    tl.store(LAST_EVENT + row, (meta & -65536) | event)
 
 
 def merge_adam_rows_(shard: torch.Tensor, exp_avg_sq: torch.Tensor, last_event: torch.Tensor,
                      beta2_history: torch.Tensor, own_vals: torch.Tensor, own_rows: torch.Tensor,
                      recv_vals: torch.Tensor, recv_rows: torch.Tensor, event: int, *, beta2: float, eps: float,
-                     step_size: float, decay: float, grad_mul: float, sq_mul: float):
+                     step_size: float, decay: float, grad_mul: float, sq_mul: float,
+                     hit_bias: float, hit_damp: float, global_bc: float):
     """Event `event`'s update of every row a contribution names: own_vals[i] (fp16 [n_own, D]) is the
     gradient of shard row own_rows[i], recv_vals[i] that of row recv_rows[i]; rows are int32, local to the
     shard, unique within own_rows and within each peer's block of recv_rows. In place on shard / exp_avg_sq /
@@ -126,7 +137,7 @@ def merge_adam_rows_(shard: torch.Tensor, exp_avg_sq: torch.Tensor, last_event: 
         _merge_adam_kernel[(n,)](
             shard, exp_avg_sq, last_event, beta2_history, own_vals, recv_vals, sorted_rows, order,
             n, num_own, event, float(beta2), float(eps), float(step_size), float(decay), float(grad_mul),
-            float(sq_mul), D=d, BLOCK=triton.next_power_of_2(d), num_warps=4,
+            float(sq_mul), hit_bias, hit_damp, global_bc, D=d, BLOCK=triton.next_power_of_2(d), num_warps=4,
         )
 
 
@@ -144,4 +155,5 @@ def _check_state(shard, exp_avg_sq, last_event, beta2_history, event):
     assert shard.dtype == torch.bfloat16 and shard.is_contiguous() and shard.shape[0] < 2 ** 31
     assert exp_avg_sq.dtype == torch.float32 and exp_avg_sq.shape == shard.shape[:1]
     assert last_event.dtype == torch.int32 and last_event.shape == shard.shape[:1]
-    assert beta2_history.dtype == torch.float32 and 0 < event < beta2_history.numel()
+    assert 0 < event < 65536
+    assert beta2_history.dtype == torch.float32 and event < beta2_history.numel()

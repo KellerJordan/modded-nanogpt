@@ -308,6 +308,8 @@ class AnvilAndAdam:
         # Adam's per-parameter scalars: 0-D CPU tensors to avoid recompilation
         self._step_size_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._eff_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self._embed_beta2 = torch.empty_like(self._step_size_t)
+        self._embed_mix = torch.empty_like(self._step_size_t)
         # ANVIL's twin-rail scalars for this step (set_rails)
         self.fast_beta, self.fast_weight = 0.0, 1.0
         self._init_banks()
@@ -545,6 +547,8 @@ class AnvilAndAdam:
                 p_state["velocity"].zero_()
                 p_state["mantissa"].zero_()
                 p_state["lane_energy"].zero_()
+            elif p_cfg.label == "embed":
+                p_cfg.adam_betas = tuple(self.param_table["embed"]["adam_betas"])
 
     def copy_lm_state_to_embed(self):
         """
@@ -800,9 +804,14 @@ class AnvilAndAdam:
         self._step_size_t.fill_(lr * (bias2 ** 0.5 / bias1))
         self._eff_wd_t.fill_(lr * lr * p_cfg.weight_decay * p_cfg.wd_mul)
 
+        # Pass both coefficients as runtime scalars for embed. Round each only after subtraction.
+        mix = 1 - beta2
+        if p_cfg.label == "embed":
+            beta2 = self._embed_beta2.fill_(beta2)
+            mix = self._embed_mix.fill_(mix)
         AnvilAndAdam._adam_update_step(
             p_slice, grad_chunk, p_state["exp_avg"], p_state["exp_avg_sq"],
-            beta1, beta2, p_cfg.eps, self._step_size_t, self._eff_wd_t
+            beta1, beta2, mix, p_cfg.eps, self._step_size_t, self._eff_wd_t
         )
 
         return p_slice
@@ -817,10 +826,10 @@ class AnvilAndAdam:
 
     @staticmethod
     @torch.compile(dynamic=False, fullgraph=True)
-    def _adam_update_step(p_slice, g_slice, exp_avg, exp_avg_sq, beta1, beta2, eps, step_size_t, eff_wd_t):
+    def _adam_update_step(p_slice, g_slice, exp_avg, exp_avg_sq, beta1, beta2, mix, eps, step_size_t, eff_wd_t):
         """Compiled Adam update step."""
         exp_avg.mul_(beta1).add_(g_slice, alpha=1 - beta1)
-        exp_avg_sq.mul_(beta2).addcmul_(g_slice, g_slice, value=1 - beta2)
+        exp_avg_sq.mul_(beta2).addcmul_(g_slice, g_slice, value=mix)
         update = exp_avg.div(exp_avg_sq.sqrt().add_(eps)).mul_(step_size_t)
         # Cautious weight decay
         mask = (update * p_slice) > 0

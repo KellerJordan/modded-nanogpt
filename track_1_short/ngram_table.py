@@ -43,6 +43,8 @@ Provenance: record #360 (ANVIL2): table size, two-channel layout, hashes, beta1 
 the per-cycle row cache and pull, the period-4 cadence. The fp16 gradient transport, the receive straight
 into the cache and the deterministic merge are this trainer's.
 """
+import math
+
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -154,10 +156,49 @@ def is_update_step(step: int) -> bool:
     return step % 2 == 1
 
 
-def adam_beta2_and_wd_mul(step: int) -> tuple[float, float]:
+def smooth(x: float) -> float:
+    x = min(1.0, max(0.0, x))
+    return x * x * (3.0 - 2.0 * x)
+
+
+def ngram_step_schedule(step: int, scheduled_iters: int, total_steps: int) -> tuple[float, float, float, float, float]:
+    """Learning rate and decay multipliers, beta2, row bias correction and hit damping."""
     if step >= NGRAM_ADAM_PERIOD4_START:
-        return NGRAM_ADAM_BETA2 ** 2, NGRAM_WD_MUL_PERIOD4
-    return NGRAM_ADAM_BETA2, NGRAM_WD_MUL
+        event = NGRAM_ADAM_PERIOD4_START // 2 + (step + 1 - NGRAM_ADAM_PERIOD4_START) // 4
+        beta2, base_decay, cadence = NGRAM_ADAM_BETA2 ** 2, NGRAM_WD_MUL_PERIOD4, 4
+    else:
+        event = (step + 1) // 2
+        beta2, base_decay, cadence = NGRAM_ADAM_BETA2, NGRAM_WD_MUL, 2
+
+    progress = min(1.0, (step + 1) / max(1, scheduled_iters))
+    maturity = smooth((event - 8) / 72.0)
+    cooldown = smooth((progress - 0.64) / 0.36)
+    transition = smooth((step - 288) / 112.0)
+    rate = NGRAM_LR_MUL * (1.0 + maturity * (0.035 + 0.022 * transition) - 0.025 * cooldown)
+    ratio = NGRAM_LR_MUL / rate
+    decay = base_decay * ratio * ratio
+
+    # Bound the first update to a rare row independently of the rate for established rows.
+    global_bc = math.sqrt(1.0 - beta2 ** max(1, event))
+    first_bc = math.sqrt(1.0 - beta2)
+    target = (3.48 - 0.48 * transition - 0.18 * cooldown) * ratio * first_bc
+    gap = global_bc - first_bc
+    if gap <= 1e-8 or global_bc <= target:
+        return rate, decay, beta2, 0.0, 0.0
+
+    remaining = max(0, total_steps - 1 - step) // cadence
+    reliability = global_bc * global_bc * (1.0 - beta2 ** remaining)
+    excess = min(1.0, (global_bc - target) / gap)
+    relative_excess = (global_bc - target) / global_bc
+    uncertainty = first_bc / global_bc
+    risk = relative_excess / (relative_excess + uncertainty)
+    correction = maturity * excess + (1.0 - maturity) * risk * excess
+
+    # Split the correction so damping fades faster with hits, preserving the first update.
+    desired = global_bc - correction * gap
+    hit_bias = correction * (1.0 - reliability * (1.0 - uncertainty))
+    hit_damp = max(0.0, (global_bc - hit_bias * gap) / desired - 1.0)
+    return rate, decay, beta2, hit_bias, hit_damp
 
 
 # -----------------------------------------------------------------------------
@@ -171,8 +212,8 @@ class NgramTable:
     (DistEnv.ngram_group), a communicator of its own.
     """
 
-    def __init__(self, cache: Tensor, max_step_tokens: int, max_events: int, rank: int, world_size: int,
-                 device: torch.device, group: dist.ProcessGroup):
+    def __init__(self, cache: Tensor, max_step_tokens: int, scheduled_iters: int, total_steps: int,
+                 rank: int, world_size: int, device: torch.device, group: dist.ProcessGroup):
         assert NGRAM_VOCAB_SIZE % world_size == 0
         assert cache.shape[1] == NGRAM_DIM and cache.dtype == torch.bfloat16
         # A cycle reads at most two rows per token of MAX_CYCLE_STEPS steps.
@@ -192,7 +233,9 @@ class NgramTable:
         # row's last_event; beta2_history[e] is event e's beta2, for replaying the events a row missed.
         self.exp_avg_sq = torch.zeros(rows, dtype=torch.float32, device=device)
         self.last_event = torch.zeros(rows, dtype=torch.int32, device=device)
-        self.beta2_history = torch.zeros(max_events + 1, dtype=torch.float32, device=device)
+        self.scheduled_iters = scheduled_iters
+        self.total_steps = total_steps
+        self.beta2_history = torch.zeros(total_steps + 1, dtype=torch.float32, device=device)
         # The live cycle's gradient summed per cache slot, rebuilt at each event.
         self.grad_per_slot = torch.empty(max_cycle_rows, NGRAM_DIM, dtype=GRAD_ACCUM_DTYPE, device=device)
         self.sinks: dict[int, Tensor] = {}  # tokens per step -> the zeros leaf, allocated once
@@ -362,15 +405,16 @@ class NgramTable:
         own_rows = pull.want[pull.lo:pull.hi] - self.first_row
         asked_rows = pull.asked - self.first_row
 
-        beta2, wd_mul = adam_beta2_and_wd_mul(step)
-        lr = lr * NGRAM_LR_MUL
+        lr_mul, wd_mul, beta2, hit_bias, hit_damp = ngram_step_schedule(step, self.scheduled_iters, self.total_steps)
+        lr *= lr_mul
         self.adam_events += 1
         event = self.adam_events
+        global_bc = (1.0 - beta2 ** event) ** 0.5
         # Before the update reads it; a fill, not an H2D, so there is no pinned buffer to race.
         self.beta2_history[event].fill_(beta2)
         merge_adam_rows_(self.shard, self.exp_avg_sq, self.last_event, self.beta2_history, own_grad, own_rows,
                          received, asked_rows, event, beta2=beta2, eps=eps,
-                         step_size=lr * (1 - beta2 ** event) ** 0.5,  # beta1 = 0: no first-moment bias
+                         step_size=lr * global_bc, global_bc=global_bc, hit_bias=hit_bias, hit_damp=hit_damp,
                          decay=lr * lr * weight_decay * wd_mul,
                          grad_mul=1 / self.world_size, sq_mul=(1 - beta2) / self.world_size ** 2)
 

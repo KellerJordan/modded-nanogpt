@@ -243,7 +243,7 @@ def main():
     # The hashed n-gram table: 1/world_size of its rows on each rank, with its own sparse Adam. Not a
     # model parameter, so neither the broadcast above nor the state_dict below ever holds it.
     ngram_table = NgramTable(model.ngram_cache, max_step_tokens=max_step_tokens,
-                             max_events=training_schedule.total_steps,
+                             scheduled_iters=training_schedule.scheduled_iterations, total_steps=training_schedule.total_steps,
                              rank=env.rank, world_size=env.world_size, device=env.device, group=env.ngram_group)
     # The row prefetch's pinned upload rings and prep thread, allocated and started off the clock.
     prefetch_staging = PrefetchStaging(max_ngram_rows=2 * MAX_CYCLE_STEPS * max_step_tokens,
