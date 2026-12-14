@@ -102,20 +102,6 @@ if _HAVE_GLUON:
         return _gl.split(c3)
 
     @_gluon.jit
-    def _g3_token_pairs(x, t_stage, W: _gl.constexpr, F8: _gl.constexpr):
-        # x [64, W] fp32 (rows in order r').  The transposed output: token pairs (2g, 2g+1) = rows (g, g+8) of the same thread -> one uint16 per pair.
-        x4 = _gl.reshape(x, [4, 2, 8, W])
-        xp = _gl.permute(x4, [0, 2, 3, 1])                   # (w, g, n, e)
-        xe, xo = _gl.split(xp)                               # [4, 8, W]: token pari / dispari
-        if F8 == 0:
-            q16 = _gl.inline_asm_elementwise("cvt.rn.satfinite.e4m3x2.f32 $0, $2, $1;", "=h,r,r", [xe, xo],
-                                             _gl.int16, True, 1)
-        else:
-            q16 = _gl.inline_asm_elementwise("cvt.rn.satfinite.e5m2x2.f32 $0, $2, $1;", "=h,r,r", [xe, xo],
-                                             _gl.int16, True, 1)
-        t_stage.store(_gl.permute(_gl.reshape(q16, [32, W]), [1, 0]))
-
-    @_gluon.jit
     def _g3_quad_split(ah, W: _gl.constexpr):
         # ah [64, W] (rows in order r' = 16w + 8e + g, columns n = 2j + p) -> four tensors [4, 8, W/2] (w, g, j), one per (e, p)
         a5 = _gl.permute(_gl.reshape(ah, [4, 2, 8, W // 2, 2]), [0, 2, 3, 1, 4])      # (w, g, j, e, p)
@@ -195,13 +181,42 @@ if _HAVE_GLUON:
 
     @_gluon.jit
     def _g3_bwd_half(ah, rh, ps, inv_ds, row_stage, t_stage, W: _gl.constexpr):
-        # ah: [64, W] fp32 (acc*dq), rh: [64, W] e4m3 (post).  dpre = bf16(2*acc*sqrt(post*ps)) -> e5m2.
-        c = (2.0 * ah * _gl.sqrt(rh.to(_gl.float32) * ps)).to(_gl.bfloat16)
-        cf = c.to(_gl.float32)
-        x = _gl.maximum(_gl.minimum(cf * inv_ds, 57344.0), -57344.0)
-        row_stage.store(x.to(_gl.float8e5))
-        _g3_token_pairs(x, t_stage, W, 1)
-        return _gl.abs(cf)
+        # ah: [64, W] fp32 (acc*dq), rh: [64, W] e4m3 (post).  dpre = bf16(2*acc*sqrt(post*ps)), then e5m2 of dpre/dscale.
+        # As in the forward: in groups of 4 elements in PTX (packed bf16x2, fp8 x2 satfinite for rows and tokens); the explicit
+        # clamp of the Triton kernel is the cvt's satfinite (same values: RN rounding then saturation, or saturation then RN,
+        # agree on finite values).  Returns the packed (bf16x2) max of |dpre|.
+        y = 2.0 * ah * _gl.sqrt(rh.to(_gl.float32) * ps)
+        x00, x01, x10, x11 = _g3_quad_split(y, W)
+        r0, r1, t0, t1, mm = _gl.inline_asm_elementwise(
+            """{
+            .reg .b32 pa, pb, fa, fb, fc, fd;
+            .reg .b16 b0, b1, b2, b3;
+            cvt.rn.bf16x2.f32 pa, $6, $5;
+            cvt.rn.bf16x2.f32 pb, $8, $7;
+            and.b32 fa, pa, 0x7fff7fff;
+            and.b32 fb, pb, 0x7fff7fff;
+            max.bf16x2 $4, fa, fb;
+            shl.b32 fa, pa, 16;
+            and.b32 fb, pa, 0xffff0000;
+            shl.b32 fc, pb, 16;
+            and.b32 fd, pb, 0xffff0000;
+            mul.f32 fa, fa, $9;
+            mul.f32 fb, fb, $9;
+            mul.f32 fc, fc, $9;
+            mul.f32 fd, fd, $9;
+            cvt.rn.satfinite.e5m2x2.f32 b0, fb, fa;
+            cvt.rn.satfinite.e5m2x2.f32 b1, fd, fc;
+            cvt.rn.satfinite.e5m2x2.f32 b2, fc, fa;
+            cvt.rn.satfinite.e5m2x2.f32 b3, fd, fb;
+            mov.b16 $0, b0;
+            mov.b16 $1, b1;
+            mov.b16 $2, b2;
+            mov.b16 $3, b3;
+            }""",
+            "=h,=h,=h,=h,=r,r,r,r,r,r", [x00, x01, x10, x11, inv_ds],
+            (_gl.int16, _gl.int16, _gl.int16, _gl.int16, _gl.int32), True, 1)
+        _g3_stores(r0, r1, t0, t1, row_stage, t_stage, W)
+        return _gl.reduce(mm, 2, _g3_pmax)
 
     @_gluon.jit
     def _g3_consumer(wg: _gl.constexpr, a_smem, b_smem, aux_smem, ready, empty, aux_ready, aux_empty, row_stage, t_stage,
@@ -220,8 +235,7 @@ if _HAVE_GLUON:
             scale2 = 1.0 / ps
         else:
             scale2 = 1.0 / _gl.load(dscale_ptr)
-        if FORWARD:
-            rm = _g3_rm_init(mma_layout, BN)
+        rm = _g3_rm_init(mma_layout, BN)
         it = 0
         tc = 0
         for tile in range(pid, num_tiles, NUM_SMS):
@@ -273,20 +287,19 @@ if _HAVE_GLUON:
                 row4_desc, [off_m // 16, 0, 0, off_n + HW],
                 row_stage.index(wg * 2 + 1)._reinterpret(row4_desc.dtype, [4, 2, 8, HW], row4_desc.layout))
             _tma.async_copy_shared_to_global(t16_desc, [off_n + HW, off_m // 2], t_stage.index(wg * 2 + 1))
-            # amax: backward = max |dpre| of the tile, one atomic_max per warpgroup and tile.  Forward = packed (bf16x2) max of
-            # relu(c) accumulated in registers; reduced across threads and atomic_max'ed once at the end of the CTA (amax =
-            # square of that max, exact: squaring is monotonic)
-            if FORWARD:
-                rm = _g3_pmax(rm, _g3_pmax(m0, m1))
-            else:
-                _gl.atomic_max(amax_ptr, _gl.max(_gl.max(_gl.maximum(m0, m1), axis=1), axis=0))
+            # amax: packed (bf16x2) max of relu(c) (forward) or |dpre| (backward) accumulated in registers; reduced across
+            # threads and atomic_max'ed once at the end of the CTA (forward: amax = square of that max, exact because
+            # squaring is monotonic)
+            rm = _g3_pmax(rm, _g3_pmax(m0, m1))
             tc += 1
         _tma.store_wait(0)
+        ml = _gl.max(_gl.max(rm << 16, axis=1), axis=0)
+        mh = _gl.max(_gl.max(rm & -65536, axis=1), axis=0)
+        vf = _gl.maximum(ml, mh).to(_gl.float32, bitcast=True)
         if FORWARD:
-            ml = _gl.max(_gl.max(rm << 16, axis=1), axis=0)
-            mh = _gl.max(_gl.max(rm & -65536, axis=1), axis=0)
-            vf = _gl.maximum(ml, mh).to(_gl.float32, bitcast=True)
             _gl.atomic_max(amax_ptr, vf * vf)
+        else:
+            _gl.atomic_max(amax_ptr, vf)
 
     @_gluon.jit(do_not_specialize_on_alignment=["dq_ptr", "ps_ptr", "amax_ptr", "dscale_ptr"])
     def _g3_kernel(a4_desc, b_desc, aux4_desc, row4_desc, t16_desc, dq_ptr, ps_ptr, dscale_ptr, amax_ptr, M, N,
