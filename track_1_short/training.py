@@ -10,7 +10,7 @@ import torch.distributed as dist
 
 from track_1_short.config import BLOCK_SIZE, VIRTUAL_SEQ_CAP, short_bwd_window_tokens
 from track_1_short.model.gpt import ForwardScheduleConfig
-from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
+from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START, smooth
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
 from track_1_short.perf.row_prefetch import RowPrefetch
 from track_1_short.sampled_softmax import SampledLoss
@@ -254,6 +254,11 @@ class TrainingManager():
             if p_cfg.optim == "anvil":
                 p_cfg.lr *= self.parity_lr[step % 2]
                 p_cfg.momentum = rail_beta
+            elif p_cfg.label == "embed":
+                # Refresh the input embedding's inherited second moment just after untie.
+                age = step - self.split_step
+                refresh = (1.0 - smooth(age / 96.0)) * smooth(age / 12.0) if do_adam and 0 < age < 96 else 0.0
+                p_cfg.adam_betas = (0.5, 0.95 - 0.032 * refresh)
             elif p_cfg.label == "value_embeds":
                 # By step, not by the run's cadence: warmup (which updates on every Adam step) then
                 # compiles the Adam step for both beta pairs.
