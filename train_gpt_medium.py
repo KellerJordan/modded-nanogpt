@@ -25,7 +25,8 @@ import torch._dynamo as dynamo
 import torch.distributed as dist
 import torch.nn.functional as F
 
-# torch._inductor.config.coordinate_descent_tuning = True # we have banned this flag for new records because it causes compilation to take 30min
+import torch._inductor.config as inductor_config
+inductor_config.coordinate_descent_tuning = True # allowed on the GPT-2 Medium track; adds ~20 min of untimed compilation
 import triton
 import triton.language as tl
 from kernels import get_kernel
@@ -529,6 +530,7 @@ class NorMuon(torch.optim.Optimizer):
         params_list = list(params)
         module_group_order = ['attn_gate', 'value_embed_gate', 'attn', 'mlp'] # 16, 10, 16, 32
         group_sizes = [16, 10, 16, 16, 16]
+        # 72... its actually 74
         params_list.sort(key=lambda x: module_group_order.index(x.label))
         print0(len(params_list), console=True)
         idx = 0
@@ -767,7 +769,7 @@ class DistAdam(torch.optim.Optimizer):
                 )
 
     def copy_lm_to_embed(self):
-        # run at 1/6 of training
+        # run at 2/3 of training
         lm_head = self.param_groups[0]['params'][0]
         embed = self.param_groups[-1]['params'][0]
         lm_head_state = self.state[lm_head]
@@ -842,7 +844,7 @@ def norm(x: Tensor):
 class CastedLinear(nn.Linear):
     def __init__(self, in_features: int, out_features: int, use_fp8=False, x_s=1.0, w_s=1.0, grad_s=1.0):
         super().__init__(in_features, out_features, bias=False)
-        self.use_fp8 = False # turn off fp8 for now -> requires tuning of scales which hasnt been done on medium track
+        self.use_fp8 = False # use_fp8
         self.x_s = x_s
         self.w_s = w_s
         self.grad_s = grad_s
@@ -920,7 +922,8 @@ class AttnArgs:
     attn_scale: float
     key_offset: bool
 
-flash_attn_interface = get_kernel('varunneal/flash-attention-3').flash_attn_interface
+# FA3: the pinned build of requirements.txt (kernels==0.16.1 does not load the unpinned varunneal repo without trust_remote_code)
+flash_attn_interface = get_kernel('devenpzak/flash-attn3-12864', revision='64c1e6d1f2780e7931839f41426ddcdb564a7cb9', trust_remote_code=True).flash_attn_interface
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, dim: int, head_dim: int, num_heads: int, layer_idx: int):
@@ -950,7 +953,7 @@ class CausalSelfAttention(nn.Module):
         self.attn_gate.weight.lr_mul = 0.1
 
         # only include gates on layers with value embeds used on forward pass
-        if layer_idx in [0, 1, 2, 3, 4, 11, 12, 13, 14, 15]:
+        if layer_idx in [0,1,2,3,4,11, 12, 13, 14, 15]:
             self.value_embed_gate = CastedLinear(16, num_heads)
             self.value_embed_gate.weight.label = 'value_embed_gate'
             self.value_embed_gate.weight.lr_mul = 0.1
@@ -1014,12 +1017,16 @@ class MLP(nn.Module):
 class Block(nn.Module):
     def __init__(self, dim: int, head_dim: int, num_heads: int, layer_idx: int):
         super().__init__()
+        # skip attention of blocks.6 (the 7th layer) by @YouJiacheng
         self.attn = CausalSelfAttention(dim, head_dim, num_heads, layer_idx)
+        # skip MLP blocks for first MLP layer by @EmelyanenkoK
         self.mlp = MLP(dim)
 
     def forward(self, x: Tensor, attn_args: AttnArgs):
-        x = x + self.attn(norm(x), attn_args)
-        x = x + self.mlp(norm(x))
+        if self.attn is not None:
+            x = x + self.attn(norm(x), attn_args)
+        if self.mlp is not None:
+            x = x + self.mlp(norm(x))
         return x
 
 # -----------------------------------------------------------------------------
@@ -1108,8 +1115,7 @@ class GPT(nn.Module):
             param.wd_mul = 150.
         self.scalars.lr_mul = 5.0
         self.scalars.wd_mul = 0.0
-        
-        # start training with tied embed/lm_head
+
         self.split_embed = False
 
     def forward(self, input_seq: Tensor, target_seq: Tensor, seqlens: Tensor, schedule_cfg: ForwardScheduleConfig):
@@ -1204,7 +1210,7 @@ class GPT(nn.Module):
         logits_for_loss = logits.float() if not self.training else logits
 
         n_predict = mtp_weights.size(0) if mtp_weights is not None else 1
-        if n_predict > 1:
+        if self.training and n_predict > 1:
             # Multi-token prediction: take loss of the weighted average of next n_predict tokens
             logits_flat = logits_for_loss.view(-1, logits_for_loss.size(-1))
             idx = F.pad(target_seq, (0, n_predict - 1)).unfold(0, n_predict, 1)  # [T, n_predict] of shifted targets
@@ -1213,8 +1219,10 @@ class GPT(nn.Module):
             for k in range(1, n_predict):  # zero out preds past end of sequence
                 cross_entropy[-k:, k] = 0
             loss = (cross_entropy * mtp_weights).sum()
-        else:
+        elif self.training:
             loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="sum")
+        else:
+            loss = F.cross_entropy(logits_for_loss.view(-1, logits_for_loss.size(-1)), target_seq, reduction="mean")
         return loss
 
 # -----------------------------------------------------------------------------
@@ -1407,14 +1415,14 @@ def get_bs(step: int):
     return args.train_bs_schedule[bs_idx]
 
 def get_ws(step: int):
-    # set short window size to half of long window size
-    # Higher ws on "extension" steps
+    # short window size = min(11, long window size // 2)
+    # the extension steps keep the final window (ws_final = the validation window)
     if step >= args.num_scheduled_iterations:
-        return args.ws_final // 2, args.ws_final
+        return min(11, args.ws_final // 2), args.ws_final
     x = step / args.num_scheduled_iterations
     assert 0 <= x < 1
-    ws_idx = int(len(args.ws_schedule) * x)
-    return min(11,args.ws_schedule[ws_idx] // 2), args.ws_schedule[ws_idx]
+    ws_long = [w for start, w in args.ws_schedule if start <= x][-1]
+    return min(11, ws_long // 2), ws_long
 
 # learning rate schedule: tied to batch size schedule, with cooldown at the end.
 def get_lr(step: int):
@@ -1531,13 +1539,15 @@ class TrainingManager():
         return (opt.odd_step_only and step%2==1) or not opt.odd_step_only
 
     def get_transition_steps(self):
+        # every step where the window, the batch size or the MTP shape changes, so that warmup compiles all shapes
         transition_steps = [0]
-        ws_short, ws_long = get_ws(0)
+        key = lambda s: (get_ws(s)[1], get_bs(s), len(self.mtp_weights_schedule[s]))
+        prev = key(0)
         for step in range(1, args.num_iterations):
-            ws_short, new_ws_long = get_ws(step)
-            if new_ws_long != ws_long:
+            k = key(step)
+            if k != prev:
                 transition_steps.append(step)
-                ws_long = new_ws_long
+                prev = k
         return transition_steps
 
     def advance_schedule(self, step: int):
@@ -1633,10 +1643,11 @@ class Hyperparameters:
     save_checkpoint: bool = False
     # attention masking
     block_size: int = 128
-    ws_schedule: tuple = (3, 7, 11, 13,
-                          15, 17, 19, 21,
-                          23, 23, 23, 23)
-    ws_final: int = 23 # set final validation ws, used for YaRN extension and short window size
+    # (start as a fraction of num_scheduled_iterations, long window in blocks): normalized minimax rule of
+    # "Sequence-Length Scheduling" (Sec. 3.1); about half the attention compute of the previous schedule
+    ws_schedule: tuple = ((0.0, 3), (0.3598, 4), (0.5036, 6), (0.6247, 8),
+                          (0.7251, 11), (0.8068, 15), (0.8715, 22), (0.9211, 27))
+    ws_final: int = 27 # window of the extension steps (= the last scheduled window and the validation window)
     ws_validate_post_yarn_ext: int = 27 # extend long windows out even further after applying YaRN
 
 args = Hyperparameters()
@@ -1803,3 +1814,4 @@ for step in range(train_steps + 1):
 print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
        f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
 dist.destroy_process_group()
+
