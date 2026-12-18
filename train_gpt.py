@@ -71,7 +71,7 @@ from track_1_short.model.gpt import (
     NO_MLP_LAYERS,
     NUM_MLP_SLOTS,
     NUM_USED_MLP_SLOTS,
-    PARALLEL_MLP_SLOT,
+    PARALLEL_RANK,
 )
 from track_1_short.model.moe import (
     MOE_ANVIL_MARGIN,
@@ -114,6 +114,9 @@ from track_1_short.sampled_softmax import ALL_CANDIDATE_COUNTS, SampledSoftmax
 from track_1_short.schedule import TrainingSchedule
 from track_1_short.tail_average import TailAverages
 from track_1_short.training import TrainingManager
+from track_1_short import screening
+import json
+from pathlib import Path
 
 # One compiled graph per (stage, sampled-softmax P, train/eval) combination: 6 train graphs (stages 0, 1, 3,
 # 4 and stage 2 at two P values), the same 6 under no_grad (the step graphs' self-checks) and the eval
@@ -206,9 +209,9 @@ def main():
     model: nn.Module = GPT(
         vocab_size=50257,
         num_layers=11,
-        num_heads=6,
+        num_heads=4,
         head_dim=128,
-        model_dim=768,
+        model_dim=512,
         max_seq_len=val_tokens_per_rank,
         ngram_dim=NGRAM_DIM,
         world_size=env.world_size,
@@ -235,7 +238,7 @@ def main():
            f"n-gram table {NGRAM_VOCAB_SIZE} x {NGRAM_DIM} on normalized token ids (PR #375); "
            f"CPLM copy band {cplm.COPY_BLOCK} train / {model.copy_eval_block} val; canonical mask on", console=True)
     print0(f"[moe] moe_bank {tuple(model.moe_bank.shape)}; mlp_bank {tuple(model.mlp_bank.shape)}: slot by dense layer "
-           f"{MLP_SLOT_OF_LAYER}, parallel slot {PARALLEL_MLP_SLOT}, "
+           f"{MLP_SLOT_OF_LAYER}, parallel residual rank {PARALLEL_RANK}, "
            f"{NUM_MLP_SLOTS - NUM_USED_MLP_SLOTS} frozen padding slots", console=True)
     for param in model.parameters():
         dist.broadcast(param.detach(), 0)
@@ -299,8 +302,7 @@ def main():
     # value_embeds' gradient buffer, row-sparse update and replica pulls, on the n-gram table's cycles.
     value_embed_pull = ValueEmbedPull(model.value_embeds, model.vocab_size, training_manager.optimizer,
                                       rank=env.rank, world_size=env.world_size, device=env.device)
-    tail_averages = TailAverages(training_manager.optimizer, env.rank, value_embed_updates=is_update_step,
-                                 total_steps=training_schedule.total_steps)
+
 
     # CUDA graphs (track_1_short/perf/cuda_graphs/): the training step's forward and backward per
     # configuration, the ANVIL bank updates, and the fp8 weight refresh. All are captured in the warmup
@@ -362,177 +364,206 @@ def main():
     optimizer_graphs.seal()
     fp8_refresh.seal()
     torch.cuda.synchronize()
-    # Every address a graph baked, before the reset: the reset must restore state in place.
-    addresses = baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs)
-    model.zero_grad(set_to_none=True)
-    model.load_state_dict(initial_state["model"])
-    training_manager.reset(initial_state["optimizer"])
-    ngram_table.reset()  # the shard, its Adam state, the live cycle and any unapplied gradient
-    value_embed_pull.reset()  # the live cycle and any unapplied gradient; the replica was restored above
-    sampled_softmax.reset()
-    del warmup_batches, warmup_prefetch, initial_state
-    # The FP8 scales are not in the state_dict: restart them from the restored weights.
-    model.rearm_fp8_bootstrap()
-    model.quantize_attn_fp8()
-    model.quantize_mlp_fp8(refresh_lm=True)
-    model.quantize_moe_full()  # MoE: the whole bank from the restored weights, exact scales
-    model.train()
-    # Replay safety: nothing a graph baked moved, and the optimizer banks still alias the live state.
-    assert_addresses_unchanged(addresses, baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs))
-    assert_banks_alias_live_state(training_manager.optimizer)
-    del addresses
-    print0(f"CUDA graphs sealed: {2 * len(step_graphs.captured)} step, {len(optimizer_graphs.graphs)} optimizer, "
-           f"{len(fp8_refresh.captured)} fp8 refresh; addresses unchanged across the reset", console=True)
-
-    ########################################
-    #        Training and validation       #
-    ########################################
-    first_shard = FirstShardStart(args.train_files)
-    batches = ScheduledBatches(train_loader(first_shard), training_schedule, steps=range(training_schedule.total_steps))
-    row_prefetch = RowPrefetch(ngram_table, value_embed_pull, batches, range(training_schedule.total_steps),
-                               is_update_step, prefetch_staging)
-
-    # The canonical mask is only needed by the final validation, so every rank builds it in a child
-    # process while we train, and model.canon_mask stays all-zero == no masking until then, which
-    # is what the intermediate validations run with. Only the buffer is allocated here; the build
-    # is started below the clock, so its whole cost -- not just its use -- lands in the timed region.
-    canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=(env.rank == 0), print0=print0,
-                                                 broadcast_from_owner=True)
-    # upload the mask after the last intermediate validation
-    canon_upload_from = max((s for s in range(training_schedule.total_steps) if s % args.val_loss_every == 0),
-                            default=0) if args.val_loss_every > 0 else 0
-
-    # the final validation's batches, prepared on the host from mid-run
-    val_prefetch = ValPrefetch(args.val_files, args.val_batch_size, args.val_tokens, env.device)
-    val_prefetch_at = training_schedule.total_steps // 2
-
-    # No cyclic GC inside the timed loop: a multi-ms generation-2 pause on one rank stalls every rank at
-    # the next collective. What survives until now is frozen out of all future scans; the garbage the
-    # loop makes is collected at each validation, with the clock stopped (record #360).
-    gc.collect()
-    gc.freeze()
-    gc.disable()
-
-    # From here a window change rebuilds only the rotary rows a training step reads; each validation
-    # completes the tables first (model/attention.py Yarn; record #360). Warmup rebuilt them whole.
-    uncompiled_model.limit_yarn_rebuild(max_step_tokens)
-
-    training_time_ms = 0
-    # Start the clock on every rank at once (PRs #390/#391): without this barrier the ranks reach the
-    # clock at different times and a rank's clock would run while it waits for another rank's pre-clock work.
-    barrier_start = time.perf_counter()
-    dist.barrier()
-    print0(f"[barrier] rank 0 waited {1000 * (time.perf_counter() - barrier_start):.1f} ms before the clock start", console=True)
-    # start the clock
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    first_shard.start()
-    canon_mask_builder.start()
-    # Prefix-token table build, inside the timed region. The tokenizer was loaded at import
-    # (get_encoding is cached in tiktoken's registry), so this pays only the table construction,
-    # split across ranks: each builds one token bucket and the max over ranks is the whole table.
-    # In-place copy and reduce keep the buffer's tensor identity, which the compiled graph holds.
-    model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=env.rank, num_buckets=env.world_size))
-    dist.all_reduce(model.prefix_table, op=dist.ReduceOp.MAX)
-    # The candidate build maps prefix targets on the host.
-    sampled_softmax.set_prefix_table(model.prefix_table.cpu().numpy())
-    # begin training
-    for step in range(training_schedule.total_steps + 1):
-        last_step = (step == training_schedule.total_steps)
-        training_manager.advance_schedule(step)
-        # --------------- VALIDATION SECTION -----------------
-        if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
-            # The deferred gathers land first: validation reads the banks and, at the last step, ships
-            # into them.
-            ship_works = []
-            if last_step:
-                val_batches = val_prefetch.batches()
-                # The final fp8 refresh is skipped, not moved off the clock: its one consumer is a
-                # training forward, and the run ends after this validation.
-                deferred_gathers.flush_final()
-                training_manager.apply_final_ws_ext()
-                # Overlap sharded tail-average all-gathers with canonical mask broadcast and val n-gram pulls (PR #415).
-                ship_works = tail_averages.ship(async_gather=True)
-                canon_mask_builder.wait()
-                canon_mask_builder.collect(model.canon_mask)
-            else:
-                deferred_gathers.flush()
-                training_manager.optimizer.land_bf16_replicas()  # MoE: the validation reads the bf16 experts
-                # On the clock: only the live cycle's rows of each value_embeds replica are current, and
-                # validation reads every token (perf/value_embed_pull.py).
-                value_embed_pull.gather_replica()
-            uncompiled_model.complete_yarn_tables()
-            # On the clock (record #360): the table has no replica, so reading the val batches and pulling
-            # their n-gram rows is part of the run's cost. The cache holds one batch, so the untimed loop
-            # below lands each batch's rows again (same routes, no new exchange) right before its forward.
-            assert args.val_tokens % args.val_batch_size == 0
-            val_steps = args.val_tokens // args.val_batch_size
-            if not last_step:
-                val_loader_iter = val_loader()
-                val_batches = [next(val_loader_iter) for _ in range(val_steps)]
-                del val_loader_iter
-            assert len(val_batches) == val_steps
-            val_pulls = ngram_table.eval_pulls([batch.ngram_ids for batch in val_batches])
-            for pull in val_pulls:
-                ngram_table.land(pull)
-            for w in ship_works:
-                w.wait()
-            if last_step:
-                canon_mask_builder.wait_broadcast()
-            # stop the clock
-            torch.cuda.synchronize()
-            training_time_ms += 1000 * (time.perf_counter() - t0)
-            if last_step:
-                canon_mask_builder.release(model.canon_mask)
-            model.eval()
-            val_loss = 0
-            uncompiled_model.cplm_diag.zero_()
-            with torch.no_grad():
-                for batch, pull in zip(val_batches, val_pulls):
-                    ngram_table.land(pull)
-                    val_loss += model(batch.inputs, batch.targets, batch.cum_seqlens, ngram_table.slots(pull, batch.ngram_ids),
-                                      training_manager.get_forward_args()).mean()
-            val_loss /= val_steps
-            del val_batches, val_pulls
-            dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
-            print0(f"step:{step}/{training_schedule.total_steps} val_loss:{val_loss:.4f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
-            # CPLM diagnostics (token-averaged over all ranks)
-            diag = uncompiled_model.cplm_diag.clone()
-            dist.all_reduce(diag)
-            n_tokens = diag[0].clamp_min(1)
-            print0(f"step:{step} cplm_diag nll:{diag[1]/n_tokens:.4f} lm_nll:{diag[2]/n_tokens:.4f} "
-                   f"alpha:{diag[3]/n_tokens:.4f} a_sink:{diag[4]/n_tokens:.4f} copy_share:{diag[5]/n_tokens:.4f}", console=True)
-            # The clock is stopped: flush the log and collect the loop's garbage here.
-            flush_log()
-            gc.collect()
-            model.train()
-            # start the clock again
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-
-        if last_step:
-            # The checkpoint has no n-gram table: it is sharded across ranks and this saves rank 0 only.
-            if env.master_process and args.save_checkpoint:
-                log = dict(step=step, code=code, model=model.state_dict(), optimizer=training_manager.get_state())
-                os.makedirs(f"logs/{args.run_id}", exist_ok=True)
-                torch.save(log, f"logs/{args.run_id}/state_step{step:06d}.pt")
-            # the last step only has the validation loop, so break to avoid training
+    del warmup_batches, warmup_prefetch
+    initial_state["model"] = {k:v.detach().to("cpu",copy=True) for k,v in initial_state["model"].items()}
+    for saved in initial_state["optimizer"]["param_states"].values():
+        for k,v in list(saved.items()):
+            if isinstance(v,torch.Tensor):saved[k]=v.detach().to("cpu",copy=True)
+    cpu_rng=torch.get_rng_state()
+    cuda_rng=torch.cuda.get_rng_state()
+    settings=json.loads(os.environ["SCREEN_SETTINGS"])
+    study=Path(os.environ["TRACK1_OUTPUT_DIR"]).resolve()
+    for rates in settings:
+        if not screening.should_run_trial(study, env.device):
             break
+        torch.set_rng_state(cpu_rng)
+        torch.cuda.set_rng_state(cuda_rng)
+        print0("SCREEN_BEGIN "+json.dumps(rates),console=True)
+        # Every address a graph baked, before the reset: the reset must restore state in place.
+        addresses = baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs)
+        tail_averages = TailAverages(training_manager.optimizer, env.rank, value_embed_updates=is_update_step,
+                                     total_steps=training_schedule.total_steps)
+        uncompiled_model.canon_mask.zero_()
+        model.zero_grad(set_to_none=True)
+        model.load_state_dict(initial_state["model"])
+        training_manager.reset(initial_state["optimizer"])
+        screening.apply_rates(training_manager, rates, study)
+        ngram_table.reset()  # the shard, its Adam state, the live cycle and any unapplied gradient
+        value_embed_pull.reset()  # the live cycle and any unapplied gradient; the replica was restored above
+        sampled_softmax.reset()
+        # The FP8 scales are not in the state_dict: restart them from the restored weights.
+        model.rearm_fp8_bootstrap()
+        model.quantize_attn_fp8()
+        model.quantize_mlp_fp8(refresh_lm=True)
+        model.quantize_moe_full()  # MoE: the whole bank from the restored weights, exact scales
+        model.train()
+        # Replay safety: nothing a graph baked moved, and the optimizer banks still alias the live state.
+        assert_addresses_unchanged(addresses, baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs))
+        assert_banks_alias_live_state(training_manager.optimizer)
+        del addresses
+        print0(f"CUDA graphs sealed: {2 * len(step_graphs.captured)} step, {len(optimizer_graphs.graphs)} optimizer, "
+               f"{len(fp8_refresh.captured)} fp8 refresh; addresses unchanged across the reset", console=True)
 
-        # --------------- TRAINING SECTION -----------------
-        train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, batches, deferred_gathers,
-                   step, uncompiled_model.lm_head_f8_col, prefetch_next=step + 1 < training_schedule.total_steps)
-        tail_averages.tick(step)
-        if step >= canon_upload_from:
-            canon_mask_builder.poll_upload(model.canon_mask)
-        if step == val_prefetch_at:
-            val_prefetch.start()
+        ########################################
+        #        Training and validation       #
+        ########################################
+        first_shard = FirstShardStart(args.train_files)
+        batches = ScheduledBatches(train_loader(first_shard), training_schedule, steps=range(training_schedule.total_steps))
+        row_prefetch = RowPrefetch(ngram_table, value_embed_pull, batches, range(training_schedule.total_steps),
+                                   is_update_step, prefetch_staging)
 
-        # logging, thinned to every PRINT_EVERY steps and the last two
-        if (step + 1) % PRINT_EVERY == 0 or step + 1 >= training_schedule.total_steps - 1:
-            approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
-            print0(f"step:{step+1}/{training_schedule.total_steps} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
+        # The canonical mask is only needed by the final validation, so every rank builds it in a child
+        # process while we train, and model.canon_mask stays all-zero == no masking until then, which
+        # is what the intermediate validations run with. Only the buffer is allocated here; the build
+        # is started below the clock, so its whole cost -- not just its use -- lands in the timed region.
+        canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=(env.rank == 0), print0=print0,
+                                                     broadcast_from_owner=True)
+        # upload the mask after the last intermediate validation
+        canon_upload_from = max((s for s in range(training_schedule.total_steps) if s % args.val_loss_every == 0),
+                                default=0) if args.val_loss_every > 0 else 0
 
+        # the final validation's batches, prepared on the host from mid-run
+        val_prefetch = ValPrefetch(args.val_files, args.val_batch_size, args.val_tokens, env.device)
+        val_prefetch_at = training_schedule.total_steps // 2
+
+        # No cyclic GC inside the timed loop: a multi-ms generation-2 pause on one rank stalls every rank at
+        # the next collective. What survives until now is frozen out of all future scans; the garbage the
+        # loop makes is collected at each validation, with the clock stopped (record #360).
+        gc.collect()
+        gc.freeze()
+        gc.disable()
+
+        # From here a window change rebuilds only the rotary rows a training step reads; each validation
+        # completes the tables first (model/attention.py Yarn; record #360). Warmup rebuilt them whole.
+        uncompiled_model.limit_yarn_rebuild(max_step_tokens)
+
+        training_time_ms = 0
+        # Start the clock on every rank at once (PRs #390/#391): without this barrier the ranks reach the
+        # clock at different times and a rank's clock would run while it waits for another rank's pre-clock work.
+        barrier_start = time.perf_counter()
+        dist.barrier()
+        print0(f"[barrier] rank 0 waited {1000 * (time.perf_counter() - barrier_start):.1f} ms before the clock start", console=True)
+        # start the clock
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        first_shard.start()
+        canon_mask_builder.start()
+        # Prefix-token table build, inside the timed region. The tokenizer was loaded at import
+        # (get_encoding is cached in tiktoken's registry), so this pays only the table construction,
+        # split across ranks: each builds one token bucket and the max over ranks is the whole table.
+        # In-place copy and reduce keep the buffer's tensor identity, which the compiled graph holds.
+        model.prefix_table.copy_(build_prefix_table_bucket(model.vocab_size, bucket=env.rank, num_buckets=env.world_size))
+        dist.all_reduce(model.prefix_table, op=dist.ReduceOp.MAX)
+        # The candidate build maps prefix targets on the host.
+        sampled_softmax.set_prefix_table(model.prefix_table.cpu().numpy())
+        # begin training
+        for step in range(training_schedule.total_steps + 1):
+            last_step = (step == training_schedule.total_steps)
+            training_manager.advance_schedule(step)
+            # --------------- VALIDATION SECTION -----------------
+            if last_step or (args.val_loss_every > 0 and step % args.val_loss_every == 0):
+                # The deferred gathers land first: validation reads the banks and, at the last step, ships
+                # into them.
+                ship_works = []
+                if last_step:
+                    val_batches = val_prefetch.batches()
+                    # The final fp8 refresh is skipped, not moved off the clock: its one consumer is a
+                    # training forward, and the run ends after this validation.
+                    deferred_gathers.flush_final()
+                    training_manager.apply_final_ws_ext()
+                    # Overlap sharded tail-average all-gathers with canonical mask broadcast and val n-gram pulls (PR #415).
+                    ship_works = tail_averages.ship(async_gather=True)
+                    canon_mask_builder.wait()
+                    canon_mask_builder.collect(model.canon_mask)
+                else:
+                    deferred_gathers.flush()
+                    training_manager.optimizer.land_bf16_replicas()  # MoE: the validation reads the bf16 experts
+                    # On the clock: only the live cycle's rows of each value_embeds replica are current, and
+                    # validation reads every token (perf/value_embed_pull.py).
+                    value_embed_pull.gather_replica()
+                uncompiled_model.complete_yarn_tables()
+                # On the clock (record #360): the table has no replica, so reading the val batches and pulling
+                # their n-gram rows is part of the run's cost. The cache holds one batch, so the untimed loop
+                # below lands each batch's rows again (same routes, no new exchange) right before its forward.
+                assert args.val_tokens % args.val_batch_size == 0
+                val_steps = args.val_tokens // args.val_batch_size
+                if not last_step:
+                    val_loader_iter = val_loader()
+                    val_batches = [next(val_loader_iter) for _ in range(val_steps)]
+                    del val_loader_iter
+                assert len(val_batches) == val_steps
+                val_pulls = ngram_table.eval_pulls([batch.ngram_ids for batch in val_batches])
+                for pull in val_pulls:
+                    ngram_table.land(pull)
+                for w in ship_works:
+                    w.wait()
+                if last_step:
+                    canon_mask_builder.wait_broadcast()
+                # stop the clock
+                torch.cuda.synchronize()
+                training_time_ms += 1000 * (time.perf_counter() - t0)
+                if last_step:
+                    canon_mask_builder.release(model.canon_mask)
+                model.eval()
+                val_loss = 0
+                uncompiled_model.cplm_diag.zero_()
+                with torch.no_grad():
+                    for batch, pull in zip(val_batches, val_pulls):
+                        ngram_table.land(pull)
+                        val_loss += model(batch.inputs, batch.targets, batch.cum_seqlens, ngram_table.slots(pull, batch.ngram_ids),
+                                          training_manager.get_forward_args()).mean()
+                val_loss /= val_steps
+                del val_batches, val_pulls
+                dist.reduce(val_loss, 0, op=dist.ReduceOp.AVG)
+                print0(f"step:{step}/{training_schedule.total_steps} val_loss:{val_loss:.7f} train_time:{training_time_ms:.0f}ms step_avg:{training_time_ms/max(step, 1):.2f}ms", console=True)
+                # CPLM diagnostics (token-averaged over all ranks)
+                diag = uncompiled_model.cplm_diag.clone()
+                dist.all_reduce(diag)
+                n_tokens = diag[0].clamp_min(1)
+                print0(f"step:{step} cplm_diag nll:{diag[1]/n_tokens:.4f} lm_nll:{diag[2]/n_tokens:.4f} "
+                       f"alpha:{diag[3]/n_tokens:.4f} a_sink:{diag[4]/n_tokens:.4f} copy_share:{diag[5]/n_tokens:.4f}", console=True)
+                # The clock is stopped: flush the log and collect the loop's garbage here.
+                flush_log()
+                gc.collect()
+                model.train()
+                # start the clock again
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+
+            if last_step:
+                training_manager.optimizer.monitor.save()
+                # The checkpoint has no n-gram table: it is sharded across ranks and this saves rank 0 only.
+                if env.master_process and args.save_checkpoint:
+                    log = dict(step=step, code=code, model=model.state_dict(), optimizer=training_manager.get_state())
+                    os.makedirs(f"logs/{args.run_id}", exist_ok=True)
+                    torch.save(log, f"logs/{args.run_id}/state_step{step:06d}.pt")
+                # the last step only has the validation loop, so break to avoid training
+                break
+
+            training_manager.optimizer.monitor.step=step
+            # --------------- TRAINING SECTION -----------------
+            train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, batches, deferred_gathers,
+                       step, uncompiled_model.lm_head_f8_col, prefetch_next=step + 1 < training_schedule.total_steps)
+            tail_averages.tick(step)
+            if step >= canon_upload_from:
+                canon_mask_builder.poll_upload(model.canon_mask)
+            if step == val_prefetch_at:
+                val_prefetch.start()
+
+            # logging, thinned to every PRINT_EVERY steps and the last two
+            if (step + 1) % PRINT_EVERY == 0 or step + 1 >= training_schedule.total_steps - 1:
+                approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
+                print0(f"step:{step+1}/{training_schedule.total_steps} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
+
+        gc.enable()
+        gc.unfreeze()
+        row_prefetch.close()
+        if env.master_process:
+            screening.record(study, os.environ["SCREEN_SERIES"], rates, args.train_seed,
+                             training_schedule, float(val_loss), training_time_ms)
+        dist.barrier()
+        del tail_averages, batches, row_prefetch, canon_mask_builder, val_prefetch
+        gc.collect()
     gc.enable()
     if args.run_evals:
         model.eval()

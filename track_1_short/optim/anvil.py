@@ -1,12 +1,15 @@
 """ANVIL (for projection matrices) + Adam (for everything else), with explicit comms scheduling."""
 from collections.abc import Callable
 from dataclasses import dataclass
+import os
+from track_1_short import fast_spec as spec
 from typing import Protocol
 
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
+from track_1_short.config import MLP_TANGENT_GAIN
 from track_1_short.exact_levers import B3_OPT, MOE_ANVIL_OPT
 from track_1_short.model.moe import MOE_ANVIL_MARGIN
 from track_1_short.perf.bank_scalars import BankScalarStaging
@@ -57,6 +60,13 @@ ANVIL_MAPS = [
     (3.477283617853, -2.503541192905, 0.479259394356),
     (2.507712624527, -1.782373685650, 0.401358534767),
 ]
+
+# Three minimax odd quintics fitted on [.008, .99], padding the propagated
+# interval by 2.5% between fits to accommodate BF16 rounding.
+THREE_MAPS = [(8.253547766863505, -24.659062462394353, 18.601283581841454), (3.6730664984054964, -2.6218800648005276, 0.4869794413815859), (2.842637251896124, -2.046662727214322, 0.43094209122678434)]
+THREE_MAP_BANKS = frozenset(filter(None, os.getenv("THREE_MAP_BANKS", "").split(",")))
+assert THREE_MAP_BANKS <= {"mlp_bank", "vo_bank", "qk_bank", "moe_bank"}
+assert "moe_bank" not in THREE_MAP_BANKS or MOE_ANVIL_OPT
 
 # Twin-rail velocity. Rail 0 is fast (beta scheduled by get_rail_beta until RAIL_ENGAGE_STEP, then
 # RAIL_FAST_BETA); rail 1 is slow (RAIL_SLOW_BETA) and accumulates from step 0. Until the engage
@@ -199,6 +209,10 @@ class AnvilBank:
     """
     label: str
     grad: Tensor          # [chunk, rows, cols] bf16: this rank's reduce-scattered gradient
+    spectral_base: Tensor | None
+    spectral_x: Tensor | None
+    spectral_large: Tensor
+    spectral_small: Tensor
     velocity: Tensor      # [2, chunk, rows, cols] fp32: fast and slow rail
     lane_energy: Tensor   # the equalizer's per-lane EMA
     mantissa: Tensor      # uint16: low half of the fp32 master weights
@@ -310,6 +324,7 @@ class AnvilAndAdam:
         self._eff_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         # ANVIL's twin-rail scalars for this step (set_rails)
         self.fast_beta, self.fast_weight = 0.0, 1.0
+        self.monitor=spec.Monitor()
         self._init_banks()
         self.bank_update = bank_update
         self.moe_publish = moe_publish
@@ -453,6 +468,10 @@ class AnvilAndAdam:
             chunk_shape = (cfg.chunk_size, *cfg.reshape[1:])
             self.banks[cfg.label] = AnvilBank(
                 label=cfg.label,
+                spectral_base=torch.empty(chunk_shape,dtype=torch.float32,device=device) if cfg.label in spec.BANKS else None,
+                spectral_x=torch.empty(chunk_shape,dtype=param.dtype,device=device) if cfg.label in spec.BANKS else None,
+                spectral_large=torch.tensor(spec.LARGE,device=device),
+                spectral_small=torch.tensor(spec.SMALL,device=device),
                 grad=torch.empty(chunk_shape, dtype=param.dtype, device=device),
                 **self.live_bank_state(cfg.label),
                 **self.bank_scalars.scalars(i),
@@ -838,7 +857,9 @@ class AnvilAndAdam:
         """Apply the ANVIL update to this rank's slice of a bank. Returns the updated p_slice."""
         bank = self.banks[p_cfg.label]
         assert grad_chunk is bank.grad
+        self.monitor.begin(bank)
         self.bank_update(bank)
+        self.monitor.end(bank)
         return bank.p_slice
 
     @staticmethod
@@ -903,15 +924,37 @@ class AnvilAndAdam:
         mantissa.copy_(p_precise_raw.to(torch.uint16))
 
 
+
+@torch.compile(dynamic=False, fullgraph=True)
+def weight_direction_update(update, weight, gain):
+    """Approximate the leading weight singular pair, then scale its tangent update."""
+    w = weight.float()
+    direction = w.square().sum(dim=-1).argmax(dim=-1)
+    rows = direction[:, None, None].expand(-1, 1, w.size(-1))
+    v = w.gather(1, rows).transpose(-2, -1)
+    v = v * v.square().sum(dim=-2, keepdim=True).clamp_min(1e-20).rsqrt()
+    u = w @ v
+    u = u * u.square().sum(dim=-2, keepdim=True).clamp_min(1e-20).rsqrt()
+    v = w.transpose(-2, -1) @ u
+    v = v * v.square().sum(dim=-2, keepdim=True).clamp_min(1e-20).rsqrt()
+    d = update.float()
+    dv = d @ v
+    ud = u.transpose(-2, -1) @ d
+    # P_u D + D P_v - P_u D P_v, the fixed-rank manifold tangent projection.
+    tangent = u @ ud + (dv - u * (ud @ v)) @ v.transpose(-2, -1)
+    return (d + gain * tangent).to(update.dtype)
+
+
 def anvil_bank_update(bank: AnvilBank):
     """One bank's ANVIL update, from its reduce-scattered gradient (the body the optimizer-tail graphs capture)."""
     # 1. Twin-rail Nesterov momentum + ANVIL whitening cascade
     if bank.label != "moe_bank" or MOE_ANVIL_OPT:
         # The same arithmetic as anvil_cascade, byte for byte (anvil_opt.py): the rails, the Nesterov blend and the
         # bf16 cast in one pass, then the cascade from the Gram on.
-        x = torch.empty_like(bank.grad)
+        x = bank.spectral_x if bank.label in spec.BANKS else torch.empty_like(bank.grad)
         _ok.pre_fused(bank.grad, bank.velocity, x, bank.momentum, bank.fast_beta, bank.fast_weight)
-        v_chunk = _ok.polar(x, bank.split_baddbmm, ANVIL_MAPS, margin=bank.margin)
+        maps = THREE_MAPS if bank.label in THREE_MAP_BANKS else ANVIL_MAPS
+        v_chunk = _ok.polar(x, bank.split_baddbmm, maps, margin=bank.margin)
     else:
         # With MOE_ANVIL_OPT disabled, the expert bank runs anvil_cascade at its own margin.
         v_chunk = anvil_cascade(
@@ -920,7 +963,10 @@ def anvil_bank_update(bank: AnvilBank):
             fast_beta_t=bank.fast_beta, fast_weight_t=bank.fast_weight,
             margin=bank.margin,
         )
-    if B3_OPT:
+    if bank.label in spec.BANKS:
+        old=spec.master(bank)
+    apply_tangent = bank.label == "mlp_bank" and MLP_TANGENT_GAIN != 0
+    if B3_OPT and not apply_tangent:
         # 2+3. Fused per-lane energy equalizer + sign-aligned cautious decay update.
         AnvilAndAdam._equalize_and_decay_update(
             bank.p_slice.view(torch.uint16), bank.mantissa, v_chunk, bank.lane_energy,
@@ -929,8 +975,13 @@ def anvil_bank_update(bank: AnvilBank):
     else:
         # 2. Equalize per-lane update energy
         v_chunk = AnvilAndAdam._rail_equalizer(v_chunk, bank.lane_energy, bank.beta2, bank.red_dim)
+        if apply_tangent:
+            v_chunk = weight_direction_update(v_chunk, bank.p_slice, MLP_TANGENT_GAIN)
         # 3. Update the parameter in place, with weight decay gated on the slow rail's sign. eff_lr is per
         #    matrix: MLP c_proj gets 2x, frozen matrices 0.
         AnvilAndAdam._sign_aligned_decay_update(
             bank.p_slice.view(torch.uint16), bank.mantissa, v_chunk, bank.eff_wd, bank.eff_lr, bank.velocity[1],
         )
+
+    if bank.label in spec.BANKS:
+        spec.apply_filter(bank,x,old)

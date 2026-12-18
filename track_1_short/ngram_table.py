@@ -58,7 +58,7 @@ from track_1_short.sharded_rows import RowOwners, RowPull, all_to_all_rows
 # rows the trigram channel (ngram_row_ids), so every owner's contiguous shard holds half of each.
 # Divisible by 8 (the shard) and < 2**31 (row ids are int32).
 NGRAM_VOCAB_SIZE = 84_602_880
-NGRAM_DIM = 768
+NGRAM_DIM = 512
 # The shared +-1 sign pool. A power of two, so `& (rows - 1)` is the non-negative remainder of the
 # wrapped int32 hash (values ~500-15000 gave similar results in the bigram record).
 NGRAM_SIGN_POOL_ROWS = 8192

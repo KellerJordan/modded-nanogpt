@@ -2,6 +2,8 @@
 import math
 from dataclasses import dataclass
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
@@ -99,12 +101,12 @@ POST_GATE_X0_LAYERS = tuple(i for i in X0_INJECT_LAYERS if i >= POST_GATE_LAYER)
 POST_GATE_BIGRAM_LAYERS = tuple(i for i in BIGRAM_INJECT_LAYERS if i >= POST_GATE_LAYER)   # (4, 5, 9)
 assert all(i < POST_GATE_LAYER for i in XSA_LAYERS), "the XSA strengths come from the pre gate"
 # The post-loop MUDD mix splits model_dim into this many channel groups, each with its own coefficient delta.
-MUDD_GROUPS = 12
+MUDD_GROUPS = 8
 # MUDD coefficients at the start of the last layer (init_mudd lists them).
 LAST_LAYER_MUDD_COEFS = 14
 # MUDD gate lane widths (init_mudd_gate): one lane per head for the XSA strengths, one lane per
 # injection site for x0 / the n-gram embedding, one for the layer-6 skip.
-MUDD_GATE_HEAD_LANES = 6
+MUDD_GATE_HEAD_LANES = 4
 MUDD_GATE_SCALE = 0.1  # the gates' output scale at init; biases are stored pre-divided by it
 # MLP bank: the slots something reads, (c_fc, c_proj) each: the dense layers' (not NO_MLP_LAYERS, not the MoE layers),
 # in layer order, then layer 8's parallel MLP, padded with zero frozen slots to an even shard count (16 matrices
@@ -113,11 +115,13 @@ _MLP_LIVE_LAYERS = tuple(layer for layer in range(NUM_LAYERS)
                          if layer not in NO_MLP_LAYERS and layer not in MOE_INDEX)   # (0, 2, 4, 10)
 MLP_SLOT_OF_LAYER = {layer: slot for slot, layer in enumerate(_MLP_LIVE_LAYERS)}
 # Layer 8 runs a second MLP in parallel, from the slot after the dense layers'.
-PARALLEL_MLP_LAYER, PARALLEL_MLP_SLOT = 8, len(_MLP_LIVE_LAYERS)
-NUM_USED_MLP_SLOTS = PARALLEL_MLP_SLOT + 1
+PARALLEL_MLP_LAYER = 8
+PARALLEL_RANK = int(os.environ.get("PR416_PARALLEL_RANK", "256"))
+PARALLEL_RELU = os.environ.get("PR416_PARALLEL_RELU", "0") == "1"
+NUM_USED_MLP_SLOTS = len(_MLP_LIVE_LAYERS)
 NUM_MLP_SLOTS = next(n for n in range(NUM_USED_MLP_SLOTS, 64) if 2 * n % 8 == 0)   # 8
 # MLP hidden size, cut from 4 * 768 = 3072 in record #360.
-MLP_HIDDEN_DIM = 2816
+MLP_HIDDEN_DIM = 2048
 
 # Static FP8 scales of the attention projection's input (e4m3, saturates entries beyond |8|) and of
 # its incoming gradient, both from record #360.
@@ -312,11 +316,11 @@ class GPT(MoEMixin, nn.Module):
         return NARROW_HEAD_DIM if layer in HALF_V_LAYERS else self.head_dim
 
     def init_mlp(self, model_dim, rank):
-        # MLP bank: c_fc and c_proj of the NUM_USED_MLP_SLOTS live MLPs (MLP_SLOT_OF_LAYER, then PARALLEL_MLP_SLOT),
+        # The ANVIL bank contains only the four remaining dense MLPs,
         # padded with frozen zero slots to NUM_MLP_SLOTS so its 2 * NUM_MLP_SLOTS matrices shard evenly over 8 GPUs.
         self.mlp_hdim = MLP_HIDDEN_DIM
         assert self.mlp_hdim % 256 == 0, self.mlp_hdim
-        self.mlp_bank = nn.Parameter(torch.empty(NUM_MLP_SLOTS, 2, self.mlp_hdim, model_dim))  # (8, 2, 2816, 768)
+        self.mlp_bank = nn.Parameter(torch.empty(NUM_MLP_SLOTS, 2, self.mlp_hdim, model_dim))
         self.mlp_bank.reshape = (2 * NUM_MLP_SLOTS, self.mlp_hdim, model_dim)  # Shape for sharding: (16, 2816, 768)
         # The optimizer leaves these matrices untouched: c_fc and c_proj of each padding slot.
         self.mlp_bank.frozen_matrices = frozenset(
@@ -325,8 +329,14 @@ class GPT(MoEMixin, nn.Module):
         # improved init scale by @YouJiacheng and @srashedll
         std = 0.5 * model_dim ** -0.5
         bound = (3 ** 0.5) * std
+        self.parallel_factors = nn.Parameter(torch.empty(2, PARALLEL_RANK, model_dim))
+        assert 0 < PARALLEL_RANK <= self.mlp_hdim
         with torch.no_grad():
-            self.mlp_bank[:NUM_USED_MLP_SLOTS, 0, :, :].uniform_(-bound, bound)  # c_fc
+            # Draw the same number of input weights before the MoE initialization.
+            fc = self.mlp_bank.new_empty((NUM_USED_MLP_SLOTS + 1, self.mlp_hdim, model_dim)).uniform_(-bound, bound)
+            self.mlp_bank[:NUM_USED_MLP_SLOTS, 0].copy_(fc[:-1])
+            self.parallel_factors[0].copy_(fc[-1, :PARALLEL_RANK])
+            self.parallel_factors[1].zero_()
             self.mlp_bank[NUM_USED_MLP_SLOTS:, 0, :, :].zero_()  # padding slots
             self.mlp_bank[:, 1, :, :].zero_()  # c_proj - zero init suggested by @Grad62304977
 
@@ -350,7 +360,6 @@ class GPT(MoEMixin, nn.Module):
         # The post-lambda each slot folds, as an index into [post_lambdas_mlp, 1]: its layer's, the parallel slot
         # layer 8's, and the appended 1 (index NUM_LAYERS) for layer 10's slot, whose post-lambda is the per-token mu[13].
         fold_src = {slot: (layer if layer < NUM_LAYERS - 1 else NUM_LAYERS) for layer, slot in MLP_SLOT_OF_LAYER.items()}
-        fold_src[PARALLEL_MLP_SLOT] = PARALLEL_MLP_LAYER
         f32, e4m3 = torch.float32, torch.float8_e4m3fn
         col_major = lambda: torch.empty(n, d, h, dtype=e4m3, device=dev).transpose(1, 2)  # (n, h, d), strides (h*d, 1, h)
         num_tiles = quantize_weights_dual_ntiles(h, d)
@@ -612,7 +621,7 @@ class GPT(MoEMixin, nn.Module):
           - paired-head attention on layers 0, 2, 5; token value embeddings added to V on 1, 2, 8, 10
           - the MLP is a routed mixture of experts on MOE_LAYERS (1, 3, 5, 6, 8; model/moe.py) and a dense
             MLP from the mlp_bank slot MLP_SLOT_OF_LAYER[i] on layers 0, 2, 4, 10; layer 8 also runs a second
-            dense MLP in parallel from PARALLEL_MLP_SLOT
+            parallel low-rank residual
           - MUDD gates are computed from x0 (for layers 0-3) and at the start of layer 4 (for layers 4-10);
             the last layer and the post-loop mix use MUDD dense connections over cached layer outputs
         """
@@ -626,7 +635,11 @@ class GPT(MoEMixin, nn.Module):
         bm_sizes = [ws_long if i in LONG_WINDOW_LAYERS else ws_short for i in range(self.num_layers)]
         # truncated attention backward on the short layers
         ws_short_bwd = schedule_cfg.ws_short_bwd if self.training else ws_short
-        bm_sizes_bwd = [ws_long if i in LONG_WINDOW_LAYERS else ws_short_bwd for i in range(self.num_layers)]
+        ws_long_bwd=ws_long
+        if self.training and ws_long >= 896:
+            ws_long_bwd = 640 if ws_long==896 else 1024
+            ws_short_bwd = min(256,ws_short_bwd)
+        bm_sizes_bwd = [ws_long_bwd if i in LONG_WINDOW_LAYERS else ws_short_bwd for i in range(self.num_layers)]
         key_offset = [i in LONG_WINDOW_LAYERS for i in range(self.num_layers)]
 
         # FP8 is training-only; validation runs the bf16 path.
@@ -811,7 +824,7 @@ class GPT(MoEMixin, nn.Module):
             # already carries it. Not on the MUDD layer, whose post-lambda mu[13] is per-token.
             fold_p = post_lambdas_mlp[i] if use_fp8 and mu is None else None
             dense = i not in MOE_INDEX   # MoE layers run no dense MLP of their own
-            if use_fp8 and (dense or i == PARALLEL_MLP_LAYER):
+            if use_fp8 and dense:
                 # One quantize of the input, shared with the parallel MLP.
                 x_f8 = quantize_dual_layout_fused(mlp_in.detach().view(-1, mlp_in.size(-1)), self._mlp_x_scale, fmt=torch.float8_e4m3fn)
             if dense:
@@ -829,12 +842,13 @@ class GPT(MoEMixin, nn.Module):
             else:
                 x = scale_add(resid_lambdas_mlp[i], x, post_lambdas_mlp[i], mlp_out)
             if i == PARALLEL_MLP_LAYER:
-                # Same input and the same post-lambda as the layer's own MLP, from its own bank slot (c_proj
-                # starts exactly zero).
-                k = PARALLEL_MLP_SLOT
-                parallel_args = self._mlp_fp8_args(k, mlp_up_f8[k], x_f8, fold_p) if use_fp8 else None
-                parallel_out = self._mlp(mlp_in, mlp_fcs[k], mlp_projs[k], parallel_args)
-                x = x + (parallel_out if fold_p is not None else scale(post_lambdas_mlp[i], parallel_out))
+                # Sum of trainable rank-one maps on the parallel residual path.
+                v, u = self.parallel_factors.to(mlp_in.dtype).unbind(0)
+                features = F.linear(mlp_in, v)
+                if PARALLEL_RELU:
+                    features = F.relu(features).square()
+                parallel_out = features @ u
+                x = x + scale(post_lambdas_mlp[i], parallel_out)
 
             if i in CACHE_LAYERS:
                 cache[i] = x

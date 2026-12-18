@@ -2,6 +2,9 @@
 import copy
 from collections.abc import Callable
 
+import os
+import json
+
 import torch
 import torch.distributed as dist
 
@@ -63,6 +66,8 @@ class TrainingManager():
             "vo_bank":        {"optim": "anvil",   "comms": "sharded",    "adam_betas": None},
             "mlp_bank":       {"optim": "anvil",   "comms": "sharded",    "adam_betas": None},
             "moe_bank":       {"optim": "anvil",   "comms": "sharded",    "adam_betas": None},
+            "parallel_factors": {"optim": "adam", "comms": "replicated", "adam_betas": [0.9, 0.99],
+                                 "lr_mul": float(os.environ.get("PR416_FACTOR_LR", "0.35")), "wd_mul": 0.0},
             "moe_router":     {"optim": "adam",    "comms": "replicated", "adam_betas": [0.9,  0.99], "lr_mul": 1.0,  "wd_mul": 0.0},
             "scalars":        {"optim": "adam",    "comms": "replicated", "adam_betas": [0.9,  0.99], "lr_mul": 5.0,  "wd_mul": 0.0},
             "smear_gate":     {"optim": "adam",    "comms": "replicated", "adam_betas": [0.9,  0.99], "lr_mul": 0.01, "wd_mul": 0.0},
@@ -107,7 +112,7 @@ class TrainingManager():
             "lm_head", "embed", "moe_bank",
             "scalars", "ssmax_scale", "smear_gate", "ve_gate_bank", "post_lambdas", "resid_lambdas",
             "mudd_w1", "mudd_w2", "mudd_w2g", "mudd_b2", "mudd_gate_w1", "mudd_gate_w2", "mudd_gate_b2",
-            "_mudd_gate_scale", "moe_router", "copy_qk_bank", "copy_k_sink", "copy_qk_gain",
+            "_mudd_gate_scale", "parallel_factors", "moe_router", "copy_qk_bank", "copy_k_sink", "copy_qk_gain",
         ]
         # work_order is the compute schedule (record #360):
         # - qk_bank and vo_bank first: their gathers are the first ones the next step's fp8 refresh waits
@@ -127,7 +132,7 @@ class TrainingManager():
             "qk_bank", "vo_bank", "value_embeds", "lm_head", "embed",
             "scalars", "ssmax_scale", "smear_gate", "ve_gate_bank", "mudd_b2", "mudd_gate_b2", "_mudd_gate_scale",
             "post_lambdas", "resid_lambdas", "copy_qk_bank", "copy_k_sink", "copy_qk_gain", "mudd_w2", "mudd_w2g", "mudd_gate_w2", "mudd_w1", "mudd_gate_w1",
-            "moe_router", "moe_bank", "mlp_bank",
+            "parallel_factors", "moe_router", "moe_bank", "mlp_bank",
         ]
 
         self.adam_defaults = adam_defaults = dict(
@@ -142,6 +147,31 @@ class TrainingManager():
             beta2=0.9,          # lane-energy EMA decay for the equalizer
             weight_decay=2.25,
         )
+
+        self.global_lr_gain = float(os.environ.get("SPEEDRUN_GLOBAL_LR", "1"))
+        self.adam_lr_gain = float(os.environ.get("SPEEDRUN_ADAM_LR", "1"))
+        self.ngram_lr_gain = float(os.environ.get("SPEEDRUN_NGRAM_LR","1"))
+        assert 0 < self.ngram_lr_gain <= 4
+        component_rates = json.loads(os.environ.get("SPEEDRUN_COMPONENT_RATES","{}"))
+        for name, multiplier in component_rates.items():
+            assert name in self.param_table and 0 < multiplier <= 4
+            cfg = self.param_table[name]
+            cfg["lr_mul"] = cfg.get("lr_mul", 1.) * multiplier
+        group = os.environ.get("SPEEDRUN_LR_GROUP", "")
+        gain = float(os.environ.get("SPEEDRUN_GROUP_GAIN", "1"))
+        anvil_names = {name for name, cfg in self.param_table.items() if cfg["optim"] == "anvil"}
+        selected = anvil_names if group == "anvil" else set(filter(None, group.split(",")))
+        if selected - anvil_names or not (0 < gain <= 8 and 0 < self.global_lr_gain <= 8):
+            raise ValueError((group, gain, self.global_lr_gain))
+        for name in selected:
+            cfg = self.param_table[name]
+            cfg["lr_mul"] = cfg.get("lr_mul", 1.) * gain
+
+        self.parity_lr = (
+            float(os.environ.get("EVEN_ANVIL_LR", "1")),
+            float(os.environ.get("ODD_ANVIL_LR", "1")),
+        )
+        assert all(0 < multiplier <= 2 for multiplier in self.parity_lr)
 
         self.optimizer = AnvilAndAdam(
             model.named_parameters(),
@@ -205,7 +235,7 @@ class TrainingManager():
     def step_optimizers(self, step: int, row_prefetch: RowPrefetch,
                         deferred_labels: frozenset[str]) -> dict[str, torch.futures.Future]:
         """The optimizer step; returns the gathers of `deferred_labels` it left in flight."""
-        step_lr = self.schedule.get_lr(step)
+        step_lr = self.schedule.get_lr(step) * self.global_lr_gain
         rail_beta = get_rail_beta(step, self.schedule.total_steps)
         # Before the engage step ANVIL reads the fast rail alone, on the scheduled beta.
         if step >= RAIL_ENGAGE_STEP:
@@ -216,15 +246,16 @@ class TrainingManager():
 
         # Update learning rates and momentum for all params
         for param, p_cfg in self.optimizer.param_cfgs.items():
-            p_cfg.lr = p_cfg.initial_lr * step_lr
+            p_cfg.lr = p_cfg.initial_lr * step_lr * (self.adam_lr_gain if p_cfg.optim == "adam" else 1.)
             if p_cfg.optim == "anvil":
+                p_cfg.lr *= self.parity_lr[step % 2]
                 p_cfg.momentum = rail_beta
             elif p_cfg.label == "value_embeds":
                 # By step, not by the run's cadence: warmup (which updates on every Adam step) then
                 # compiles the Adam step for both beta pairs.
                 p_cfg.adam_betas, p_cfg.wd_mul = value_embed_betas_and_wd_mul(step)
 
-        table_event = row_prefetch.optimizer_event(step, lr=self.adam_defaults["lr"] * step_lr,
+        table_event = row_prefetch.optimizer_event(step, lr=self.adam_defaults["lr"] * step_lr * self.adam_lr_gain * self.ngram_lr_gain,
                                                    weight_decay=self.adam_defaults["weight_decay"],
                                                    eps=self.adam_defaults["eps"])
         deferred = self.optimizer.step(do_adam=do_adam, sparse_update=table_event, deferred_labels=deferred_labels)

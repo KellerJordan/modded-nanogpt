@@ -54,9 +54,12 @@ def pre_fused(grad, velocity, out, mom_t, bf_t, bw_t, block=2048, num_warps=8):
 
 # (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages) per (kernel, output edge); picked by offline tuning
 _GRAM_CFG = {
+    ("XTX", 512): (64, 128, 128, 4, 3),
     ("XTX", 768): (64, 128, 128, 4, 3),
+    ("XXT", 512): (64, 128, 128, 4, 3),
     ("XXT", 768): (64, 128, 128, 4, 3),
     ("XXT", 256): (64, 64, 128, 4, 3),
+    ("baAA", 512): (64, 128, 128, 4, 3),
     ("baAA", 768): (64, 128, 128, 4, 3),
     ("baAA", 256): (64, 64, 64, 4, 4),
 }

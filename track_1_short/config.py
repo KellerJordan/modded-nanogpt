@@ -64,7 +64,7 @@ def short_bwd_window_tokens(stage: TrainingStage) -> int:
 # the batch-24 stage plus the batch-20 taper, which takes TAPER_DURATION of it.
 STAGE_DURATIONS = [0.2854, 0.3209, 0.3931]
 STAGE_DURATIONS = [d / sum(STAGE_DURATIONS) for d in STAGE_DURATIONS]
-TAPER_DURATION = 0.06
+TAPER_DURATION = 0.025
 # Record #360 grew its run by 52 steps without re-deriving the fractions: the extra steps all go to
 # the batch-24 stage (index 2), which keeps every later boundary's Adam-step (odd/even) parity.
 # Trimmed by 4 steps (52 -> 48, 1049 total, preserving mod-4 parity) with centered mask-aware SSMax.
@@ -78,7 +78,8 @@ BLOCK_SIZE = 128
 # Documents may run to 3072 tokens in the last stages, but attention segments are cut at this many
 # tokens (the loader adds segment boundaries; the token stream is untouched). A whole number of blocks.
 VIRTUAL_SEQ_CAP = 2560
-TAPER_BATCH_UNITS = 20
+TAPER_BATCH_UNITS = int(os.environ.get("TAPER_BATCH_UNITS", "16"))
+MLP_TANGENT_GAIN = float(os.environ.get("MLP_TANGENT_GAIN", "-0.5"))
 # The lr decays linearly to its floor over the last LR_COOLDOWN_FRAC of the main stages (record #360).
 LR_COOLDOWN_FRAC = 0.80
 # embed unties from lm_head at the start of this stage, the extension stage (record #360).
