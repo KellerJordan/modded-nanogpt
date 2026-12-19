@@ -125,17 +125,49 @@ def _(g, pool, inp):
     return _launch_shape(pool, inp, g.shape[-1], 2)[0]
 
 
+@triton.jit
+def _read(C,I,P,T,Y,N:tl.constexpr,R:tl.constexpr,B:tl.constexpr,S:tl.constexpr,E:tl.constexpr,
+          LONG:tl.constexpr,B0:tl.constexpr,B1:tl.constexpr,T0:tl.constexpr,T1:tl.constexpr,T2:tl.constexpr):
+    row=tl.program_id(0)*R+tl.arange(0,R)
+    a=tl.load(I+row);b=tl.load(I+N+row)
+    if LONG:
+        a=a.to(tl.int64);b=b.to(tl.int64)
+    ra,rb=_sign_rows(T,row,row<N,8191,B0,B1,T0,T1,T2)
+    for j in tl.static_range(768//(S*B)):
+        col=(tl.program_id(1)+j*S)*B+tl.arange(0,B)
+        xa=tl.load(C+a[:,None]*768+col[None,:],eviction_policy='evict_first' if E==2 else '').to(tl.float32)
+        xb=tl.load(C+b[:,None]*768+col[None,:],eviction_policy='evict_first' if E==2 else '').to(tl.float32)
+        sa=tl.load(P+ra[:,None]*768+col[None,:],eviction_policy='evict_last' if E else '').to(tl.float32)
+        sb=tl.load(P+rb[:,None]*768+col[None,:],eviction_policy='evict_last' if E else '').to(tl.float32)
+        tl.store(Y+row[:,None]*768+col[None,:],xa*sa+xb*sb)
+
+def read(cache,slots,pool,inp,cfg):
+    r,b,s,e,w=cfg;n=inp.numel()
+    assert n%r==0 and pool.shape==(8192,768) and cache.size(1)==768
+    assert all(a.is_contiguous() for a in (cache,slots,pool,inp))
+    out=cache.new_empty((n,768))
+    _read[(n//r,s)](cache,slots,pool,inp,out,n,r,b,s,e,cache.numel()>=2**31,num_warps=w,num_stages=1,**_HASH_CONSTS)
+    return out
+
+@torch.library.custom_op("nanogpt::sign_read", mutates_args=())
+def sign_read(cache: torch.Tensor, slots: torch.Tensor, pool: torch.Tensor, inp: torch.Tensor) -> torch.Tensor:
+    return read(cache,slots,pool,inp,(8, 256, 3, 0, 8))
+
+@sign_read.register_fake
+def _(cache,slots,pool,inp):
+    return cache.new_empty((inp.shape[0],768))
+
 class _NgramEmbed(torch.autograd.Function):
     """The whole gradient goes to `sink` and nothing to `cache`: no table-sized gradient is ever built."""
     @staticmethod
     def forward(ctx, cache, slots, pool, inp, sink):
         ctx.save_for_backward(pool, inp)
-        return torch.ops.nanogpt.ngram_embed_fwd(cache, slots, pool, inp)
+        return torch.ops.nanogpt.sign_read(cache, slots, pool, inp)
 
     @staticmethod
     def backward(ctx, g):
         pool, inp = ctx.saved_tensors
-        return None, None, None, None, torch.ops.nanogpt.ngram_embed_bwd(g, pool, inp)
+        return None, None, None, None, g.contiguous()
 
 
 def ngram_embedding(cache, slots, pool, inp, sink):

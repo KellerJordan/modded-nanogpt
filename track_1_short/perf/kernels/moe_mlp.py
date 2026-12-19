@@ -298,9 +298,10 @@ def grouped_dw_kernel(a_desc, b_desc, c_desc, offs_ptr, scale_a_ptr, scale_b_ptr
     tiles_per_expert = num_pid_m * num_pid_n
     scale = tl.load(scale_a_ptr) * tl.load(scale_b_ptr)
     add_old = tl.load(acc_flag_ptr) != 0
-    for tile_id in tl.range(start_pid, E * tiles_per_expert, NUM_SMS):
-        expert = tile_id // tiles_per_expert
-        r = tile_id % tiles_per_expert
+    for tile_id in tl.range(start_pid, E * tiles_per_expert, NUM_SMS, flatten=True):
+        block = tile_id // (1 * tiles_per_expert)
+        expert = block * 1 + tile_id % 1
+        r = (tile_id // 1) % tiles_per_expert
         pid_m = r // num_pid_n
         pid_n = r % num_pid_n
         seg_end = tl.load(offs_ptr + expert)
@@ -344,15 +345,15 @@ def _grouped_weight_grad_impl(a_t, b_t, offs, scale_a, scale_b, n_experts, out, 
     a_desc = TensorDescriptor.from_tensor(a_t, [DW_BLOCK_M, BLOCK_K])
     b_desc = TensorDescriptor.from_tensor(b_t, [DW_BLOCK_N, BLOCK_K])
     c_desc = TensorDescriptor.from_tensor(out, [DW_BLOCK_M, DW_BLOCK_N // 2])
-    num_sms = torch.cuda.get_device_properties(a_t.device).multi_processor_count
+    num_sms = 264
     grid = (min(num_sms, E * (H // DW_BLOCK_M) * (N // DW_BLOCK_N)),)
 
     def launch(stages):
         grouped_dw_kernel[grid](a_desc, b_desc, c_desc, offs, scale_a, scale_b, acc_flag, H, N,
                                 E=E, BLOCK_SIZE_M=DW_BLOCK_M, BLOCK_SIZE_N=DW_BLOCK_N, BLOCK_SIZE_K=BLOCK_K,
-                                NUM_SMS=num_sms, num_stages=stages, num_warps=8)
+                                NUM_SMS=num_sms, num_stages=stages, num_warps=4)
 
-    _launch_with_stage_retry(("dw", E), 4, launch)
+    _launch_with_stage_retry(("dw", E), 5, launch)
     return out.view(E, H, N)
 
 
@@ -497,7 +498,7 @@ def _moe_dispatch_impl(row_expert: torch.Tensor, n_experts: int):
     E_PAD = max(2, triton.next_power_of_2(E))
     # The place kernel scans a [block, E_PAD] int32 one-hot through shared memory: keep it <= 64 KB
     # (1024 rows up to E_PAD = 16; E = 40 at 1024 rows asked 256 KB, over the H100's 227 KB).
-    block = min(DISPATCH_BLOCK, max(BLOCK_M, 16384 // E_PAD))
+    block = min(128, max(BLOCK_M, 16384 // E_PAD))
     while triton.cdiv(n, block) > 512:
         block *= 2
     num_blocks = triton.cdiv(n, block)
@@ -513,7 +514,7 @@ def _moe_dispatch_impl(row_expert: torch.Tensor, n_experts: int):
     _dispatch_count_kernel[(num_blocks,)](row_expert, block_counts, n, E_PAD=E_PAD, BLOCK=block, num_warps=4)
     _dispatch_place_kernel[(triton.cdiv(m_pad, block),)](
         row_expert, block_counts, dest, src, offs, counts, tile_expert, n, m_pad, num_blocks,
-        E=E, E_PAD=E_PAD, NB_PAD=NB_PAD, BLOCK=block, TILE=BLOCK_M, num_warps=8)
+        E=E, E_PAD=E_PAD, NB_PAD=NB_PAD, BLOCK=block, TILE=BLOCK_M, num_warps=4)
     return dest, src, offs, tile_expert, counts
 
 
@@ -604,7 +605,7 @@ def _grad_gather_quant_impl(grad, y_pad, src, gate, scale):
 # -----------------------------------------------------------------------------
 # dx of the routed layer: the experts' dx back in token order plus the router's dlogits @ W_router.
 
-DX_BLOCK_M, DX_BLOCK_D = 64, 128
+DX_BLOCK_M, DX_BLOCK_D = 32, 128
 
 
 @triton.jit
@@ -634,20 +635,20 @@ def _dx_combine_impl(dx_pad, dest, dlogits, router_w):
     assert dest.shape == (n,), (dest.shape, n)
     out = torch.empty((n, D), device=dx_pad.device, dtype=torch.bfloat16)
     _dx_combine_kernel[(triton.cdiv(n, DX_BLOCK_M), D // DX_BLOCK_D)](
-        dx_pad, dest, dlogits, router_w, out, n, D=D, E=E, BM=DX_BLOCK_M, BD=DX_BLOCK_D, num_warps=8)
+        dx_pad, dest, dlogits, router_w, out, n, D=D, E=E, BM=DX_BLOCK_M, BD=DX_BLOCK_D, num_warps=1)
     return out
 
 
 # -----------------------------------------------------------------------------
 # The autograd op: the experts' core, then the routed layer around it (router inside).
 
-def _experts_forward(rows, src, tile_expert, up_row, down_col, w1_scales, w2_scales, x_scale, post_scale, post_amax):
+def _experts_forward(x_f8, x_t, rows, src, tile_expert, up_row, down_col, w1_scales, w2_scales, x_scale, post_scale, post_amax):
     """y_pad [M, D] bf16 (ungated, padded layout) and what the backward needs: post_f8, post_t, x_t. rows [T, D]
     are the token rows, src indexes them in the padded layout."""
     D = rows.size(1)
     E, H, _ = down_col.shape
     assert up_row.shape == (E * H, D)
-    x_f8, x_t = gather_quant_dual(rows, src, x_scale)
+
     post_f8, post_t = grouped_linear_relu_square(x_f8, up_row, tile_expert, w1_scales, x_scale, H,
                                                  forward=True, post_scale=post_scale, amax=post_amax)
     # down_col (E, h, D) column-major: its storage is W2[e].T [D, h], stacked
@@ -656,12 +657,11 @@ def _experts_forward(rows, src, tile_expert, up_row, down_col, w1_scales, w2_sca
     return y_pad, post_f8, post_t, x_t
 
 
-def _experts_backward(ctx, grad, y_pad, post_f8, post_t, x_t, gate, src, offs, tile_expert, bank_grad):
+def _experts_backward(ctx, grad, y_pad, post_f8, post_t, x_t, gate, src, offs, tile_expert, bank_grad, g_f8, g_t):
     """(dx_pad [M, D] bf16, ds_pad [M] fp32 the gate's gradient per padded row).  dW1 / dW2 go straight into bank_grad's
     slots ctx.slot_up / ctx.slot_down (added to what is there when acc_flag[0] != 0). grad is [T, D], gate [T]."""
     E, H = ctx.E, ctx.H
     D = grad.size(1)
-    g_f8, g_t, ds_pad = grad_gather_quant(grad.contiguous(), y_pad, src, gate, ctx.g_scale)
     torch.ops.nanogpt_moe.dw_into_bank(post_t, g_t, offs, ctx.post_scale, ctx.g_scale, bank_grad, ctx.slot_down,
                                        ctx.acc_flag)
     dpre_f8, dpre_t = grouped_linear_relu_square(g_f8, ctx.down_row, tile_expert, ctx.w2_scales, ctx.g_scale, H,
@@ -669,9 +669,7 @@ def _experts_backward(ctx, grad, y_pad, post_f8, post_t, x_t, gate, src, offs, t
                                                  amax=ctx.dpre_amax, dpre_scale=ctx.dpre_scale)
     torch.ops.nanogpt_moe.dw_into_bank(dpre_t, x_t, offs, ctx.dpre_scale, ctx.x_scale, bank_grad, ctx.slot_up,
                                        ctx.acc_flag)
-    dx_pad = grouped_mm(dpre_f8, ctx.up_col.transpose(1, 2).reshape(E * D, H), tile_expert, ctx.w1_scales,
-                        ctx.dpre_scale, D)
-    return dx_pad, ds_pad
+    return dpre_f8
 
 
 def _keep_for_backward(ctx, w_fc, up_col, down_row, w1_scales, w2_scales, x_scale, g_scale, post_scale,
@@ -716,13 +714,11 @@ class RoutedFP8MoE(torch.autograd.Function):
         assert topk == 1, "the MoE kernels route top-1 only"
         assert bank_grad is not None, "the experts' dW is written straight into the bank's gradient"
         assert router_w.shape == (E, rows.size(1)) and post.numel() == 1
-        probs = torch.softmax(torch.nn.functional.linear(rows, router_w).float(), dim=-1)
-        gate, expert = probs.max(dim=-1)
-        topi = expert[:, None]
-        dest, src, offs, tile_expert, counts = moe_dispatch(expert, E)
+        probs,gate,expert,dest,src,offs,tile_expert,counts,x_f8,x_t=_routefront(rows,router_w,x_scale,layer)
+        topi=expert[:,None]
         post_f = post.float().reshape(())
         scale = gate * post_f
-        y_pad, post_f8, post_t, x_t = _experts_forward(rows, src, tile_expert, up_row, down_col, w1_scales,
+        y_pad, post_f8, post_t, x_t = _experts_forward(x_f8, x_t, rows, src, tile_expert, up_row, down_col, w1_scales,
                                                        w2_scales, x_scale, post_scale, post_amax)
         ctx.save_for_backward(y_pad, post_f8, post_t, x_t, scale, src, dest, offs, tile_expert, rows, router_w, probs,
                               topi, gate, post_f, bank_grad)
@@ -740,16 +736,13 @@ class RoutedFP8MoE(torch.autograd.Function):
         y_pad, post_f8, post_t, x_t, scale, src, dest, offs, tile_expert = (
             st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], st[8])
         rows, router_w, probs, topi, gate, post_f, bank_grad = st[9], st[10], st[11], st[12], st[13], st[14], st[15]
-        dx_pad, ds_pad = _experts_backward(ctx, grad, y_pad, post_f8, post_t, x_t, scale, src, offs, tile_expert,
-                                           bank_grad)
-        ds = ds_pad.index_select(0, dest)                               # d out / d scale, per token
-        dpost = (ds * gate).sum().to(ctx.post_dtype).reshape(ctx.post_shape) if ctx.needs_input_grad[2] else None
-        # gate[t] = probs[t, topi[t]]: its gradient joins the load-balancing loss's at the chosen expert
         dp = torch.zeros_like(probs) if dprobs is None else dprobs.float()
-        dp = dp.scatter_add(1, topi, (ds * post_f).view(1, -1).t())
-        dlogits = probs * (dp - (probs * dp).sum(-1, keepdim=True))    # softmax backward, fp32
-        dlogits_bf = dlogits.to(torch.bfloat16)                          # logits were bf16 (F.linear)
-        dx = dx_combine(dx_pad, dest, dlogits_bf.float(), router_w)
+        g_f8, g_t, dlogits_bf, scalar = _gate_vjp(grad.contiguous(), y_pad, src, scale, ctx.g_scale, dest,
+                                                 probs, topi.reshape(-1), dp, post_f, gate)
+        dpost = scalar.to(ctx.post_dtype).reshape(ctx.post_shape) if ctx.needs_input_grad[2] else None
+        dpre_f8 = _experts_backward(ctx, grad, y_pad, post_f8, post_t, x_t, scale, src, offs, tile_expert, bank_grad, g_f8, g_t)
+        dx = _routed_op(dpre_f8, ctx.up_col.transpose(1, 2).reshape(ctx.E * 768, ctx.H),
+                        tile_expert, ctx.w1_scales, ctx.dpre_scale, src, dest, dlogits_bf, router_w)
         drouter = dlogits_bf.t() @ rows
         return (dx, drouter, dpost, None, None) + (None,) * 17
 
@@ -920,3 +913,562 @@ def transpose_copy_batched(src: torch.Tensor, dst: torch.Tensor):
         num_warps=8,
         num_stages=2,
     )
+
+
+@triton.jit
+def _routed_dx_kernel(
+    A,
+    B,
+    EXPERT,
+    SCALE,
+    DS,
+    SRC,
+    DL,
+    R,
+    O,
+    M,
+    T,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SMS: tl.constexpr,
+    FUSE: tl.constexpr,
+    ORDER: tl.constexpr,
+    FLAT: tl.constexpr,
+):
+    count = M // BM * (768 // BN)
+    ds = tl.load(DS)
+    for tile in tl.range(tl.program_id(0), count, SMS, flatten=FLAT):
+        if ORDER:
+            i = tile % (M // BM) * BM
+            j = tile // (M // BM) * BN
+        else:
+            i = tile // (768 // BN) * BM
+            j = tile % (768 // BN) * BN
+        e = tl.load(EXPERT + i // 128)
+        factor = tl.load(SCALE + e) * ds
+        token = tl.load(SRC + i + tl.arange(0, BM))
+        col = j + tl.arange(0, BN)
+        acc = tl.zeros((BM, BN), tl.float32)
+        for k in range(1024 // BK):
+            a = A.load([i, k * BK])
+            b = B.load([e * 768 + j, k * BK])
+            acc = tl.dot(a, tl.trans(b), acc)
+        z = (acc * factor).to(tl.bfloat16).to(tl.float32)
+        if FUSE:
+            for expert in tl.static_range(8):
+                w = tl.load(DL + token * 8 + expert, token < T, 0.0).to(tl.float32)
+                v = tl.load(R + expert * 768 + col).to(tl.float32)
+                z += w[:, None] * v[None, :]
+        tl.store(O + token[:, None] * 768 + col[None, :], z, token[:, None] < T)
+
+
+@triton.jit
+def _add_router(OUT, DL, R, BM: tl.constexpr, BN: tl.constexpr):
+    row = tl.program_id(0) * BM + tl.arange(0, BM)
+    col = tl.program_id(1) * BN + tl.arange(0, BN)
+    off = row[:, None] * 768 + col[None, :]
+    z = tl.load(OUT + off).to(tl.float32)
+    for e in tl.static_range(8):
+        w = tl.load(DL + row * 8 + e).to(tl.float32)
+        v = tl.load(R + e * 768 + col).to(tl.float32)
+        z += w[:, None] * v[None, :]
+    tl.store(OUT + off, z)
+
+
+def routed_dx(a, b, tile, scale, ds, src, dl, r, cfg):
+    bm, bn, bk, sms, fuse, order, flat, w, stages = cfg
+    m = a.size(0)
+    n = dl.size(0)
+    assert m % 128 == n % 32 == 0 and a.shape == (m, 1024) and b.shape == (6144, 1024)
+    assert r.shape == (8, 768) and dl.shape == (n, 8) and src.numel() == m
+    assert all(t.is_contiguous() for t in (a, b, tile, scale, src, dl, r))
+    out = torch.empty((n, 768), device=a.device, dtype=torch.bfloat16)
+    ad = TensorDescriptor.from_tensor(a, [bm, bk])
+    bd = TensorDescriptor.from_tensor(b, [bn, bk])
+    size = m // bm * (768 // bn)
+    stride = sms or size
+    _routed_dx_kernel[(min(size, stride),)](
+        ad,
+        bd,
+        tile,
+        scale,
+        ds,
+        src,
+        dl,
+        r,
+        out,
+        m,
+        n,
+        bm,
+        bn,
+        bk,
+        stride,
+        fuse,
+        order,
+        flat,
+        num_warps=w,
+        num_stages=stages,
+    )
+    if not fuse:
+        _add_router[(n // 32, 6)](out, dl, r, 32, 128, num_warps=1)
+    return out
+
+
+_route_cfg = {
+    16384: (128, 64, 128, 264, 1, 0, 1, 8, 4),
+    32768: (128, 128, 128, 264, 1, 0, 0, 4, 3),
+    40960: (128, 128, 128, 132, 1, 0, 1, 8, 5),
+    49152: (128, 128, 128, 264, 1, 0, 0, 4, 3),
+}
+
+_route_verified = {}
+
+
+@torch.library.custom_op("nanogpt_moe::routed_dx", mutates_args=())
+def _routed_op(
+    a: Tensor, b: Tensor, tile: Tensor, scale: Tensor, ds: Tensor, src: Tensor, dest: Tensor, dl: Tensor, r: Tensor
+) -> Tensor:
+    def original():
+        padded = _grouped_mm_impl(a, b, tile, scale, ds, 768)
+        return _dx_combine_impl(padded, dest, dl.float().contiguous(), r)
+
+    n = dl.size(0)
+    assert n in _route_cfg and dl.dtype == torch.bfloat16 and dl.is_contiguous()
+    key = (n, a.size(0), a.device.index)
+    out = dot_dx(a, b, tile, scale, ds, src, dl, r, _dot_cfg)
+    if key not in _route_verified:
+        assert not torch.cuda.is_current_stream_capturing()
+        ref = original()
+        old = routed_dx(a, b, tile, scale, ds, src, dl, r, _route_cfg[n])
+        assert torch.equal(old.view(torch.uint8), ref.view(torch.uint8))
+        err = float((out.float() - ref.float()).norm() / ref.float().norm().clamp_min(1.0e-20))
+        assert 0 <= err < 0.001, err
+        import os
+
+        os.write(1, f"[route check] {key} True\n[dot check] {a.device.index} {n} {err}\n".encode())
+        _route_verified[key] = True
+    return out
+
+
+@_routed_op.register_fake
+def _(a, b, tile, scale, ds, src, dest, dl, r):
+    return r.new_empty((dl.shape[0], 768))
+
+
+@triton.jit
+def _finish(ds, t, valid, P, I, DP, POST, DLOG, DPART, B: tl.constexpr):
+    off = t[:, None] * 8 + tl.arange(0, 8)[None, :]
+    p = tl.load(P + off, valid[:, None], 0.0)
+    i = tl.load(I + t, valid, 0)
+    mask = i[:, None] == tl.arange(0, 8)[None, :]
+    g = tl.load(DP + off, valid[:, None], 0.0) + tl.where(mask, (ds * tl.load(POST))[:, None], 0.0)
+    dl = p * (g - tl.sum(p * g, 1)[:, None])
+    tl.store(DLOG + off, dl, valid[:, None])
+    tl.store(DPART + t, ds * tl.sum(tl.where(mask, p, 0.0), 1), valid)
+
+
+@triton.jit
+def _gather(
+    G,
+    Y,
+    SRC,
+    GATE,
+    SCALE,
+    ROW,
+    COL,
+    PART,
+    P,
+    I,
+    DP,
+    POST,
+    DLOG,
+    DPART,
+    N,
+    M,
+    B: tl.constexpr,
+    D: tl.constexpr,
+    S: tl.constexpr,
+    ORDER: tl.constexpr,
+    FUSE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if ORDER & 1:
+        part = pid // (M // B)
+        row = pid % (M // B) * B + tl.arange(0, B)
+    else:
+        part = pid % S
+        row = pid // S * B + tl.arange(0, B)
+    t = tl.load(SRC + row)
+    valid = t < N
+    gate = tl.load(GATE + t, valid, 0.0)
+    inv = 1.0 / tl.load(SCALE)
+    ds = tl.full((B,), 0.0, tl.float32)
+    for j in tl.static_range(768 // (S * D)):
+        col = part * (768 // S) + j * D + tl.arange(0, D)
+        ix = row[:, None] * 768 + col[None, :]
+        g = tl.load(G + t[:, None] * 768 + col[None, :], valid[:, None], 0.0).to(tl.float32)
+        y = tl.load(Y + ix, valid[:, None], 0.0).to(tl.float32)
+        ds += tl.sum(g * y, 1)
+        q = tl.maximum(-57344.0, tl.minimum(57344.0, g * gate[:, None] * inv)).to(tl.float8e5)
+        if ORDER & 2:
+            tl.store(ROW + ix, q)
+        tl.store(COL + col[:, None] * M + row[None, :], tl.trans(q))
+        if not (ORDER & 2):
+            tl.store(ROW + ix, q)
+    if FUSE:
+        _finish(ds, t, valid, P, I, DP, POST, DLOG, DPART, B)
+    else:
+        tl.store(PART + part * M + row, ds)
+
+
+@triton.jit
+def _reduce(PART, DEST, P, I, DP, POST, DLOG, DPART, M, S: tl.constexpr, B: tl.constexpr):
+    t = tl.program_id(0) * B + tl.arange(0, B)
+    row = tl.load(DEST + t)
+    ds = tl.full((B,), 0.0, tl.float32)
+    for j in tl.static_range(S):
+        ds += tl.load(PART + j * M + row)
+    _finish(ds, t, t >= 0, P, I, DP, POST, DLOG, DPART, B)
+
+
+def router(ds, dest, p, i, dp, post, gate):
+    v = ds.index_select(0, dest)
+    a = dp.scatter_add(1, i[:, None], (v * post)[:, None])
+    return (p * (a - (p * a).sum(-1, keepdim=True))).bfloat16(), (v * gate).sum()
+
+
+def compute(args, c):
+    g, y, src, gate, s, dest, p, i, dp, post, top = args
+    n = g.size(0)
+    size = src.numel()
+    b, d, split, order, w, finish = c
+    row = torch.empty_like(y, dtype=E5M2)
+    col = torch.empty_like(y.T, dtype=E5M2, memory_format=torch.contiguous_format)
+    part = p.new_empty((split, size))
+    dl = p.new_empty(p.shape, dtype=torch.bfloat16)
+    grad = p.new_empty(n)
+    _gather[(size // b * split,)](
+        g,
+        y,
+        src,
+        gate,
+        s,
+        row,
+        col,
+        part,
+        p,
+        i,
+        dp,
+        post,
+        dl,
+        grad,
+        n,
+        size,
+        b,
+        d,
+        split,
+        order,
+        not finish,
+        num_warps=w,
+    )
+    if finish:
+        _reduce[(n // finish,)](part, dest, p, i, dp, post, dl, grad, size, split, finish, num_warps=4)
+    return row, col, dl, grad.sum()
+
+
+gate_cfg = (32, 128, 6, 0, 2, 128)
+
+_gate_verified = set()
+
+
+@torch.library.custom_op("nanogpt_moe::gate_vjp", mutates_args=())
+def _gate_vjp(
+    g: Tensor,
+    y: Tensor,
+    src: Tensor,
+    gate: Tensor,
+    s: Tensor,
+    dest: Tensor,
+    p: Tensor,
+    i: Tensor,
+    dp: Tensor,
+    post: Tensor,
+    top: Tensor,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    assert all(x.is_contiguous() for x in (g, y, src, gate, p, i, dest, top))
+    args = (g, y, src, gate, s, dest, p, i, dp.contiguous(), post, top)
+    row, col, dl, dpost = compute(args, gate_cfg)
+    n = g.size(0)
+    if n not in _gate_verified:
+        assert not torch.cuda.is_current_stream_capturing()
+        a, b, ds = _grad_gather_quant_impl(g, y, src, gate, s)
+        assert torch.equal(a.view(torch.uint8), row.view(torch.uint8)) and torch.equal(
+            b.view(torch.uint8), col.view(torch.uint8)
+        )
+        ref, scalar = router(ds, dest, p, i, dp, post, top)
+        err = float((dl.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-12))
+        diff = float((scalar - dpost).abs() / scalar.abs().clamp_min(1e-8))
+        import os
+
+        os.write(1, f"[gate check] {g.device.index} {n} {err} {diff}\n".encode())
+        assert 0 <= err <= 0.005 and 0 <= diff <= 0.005
+        _gate_verified.add(n)
+    return row, col, dl, dpost
+
+
+@_gate_vjp.register_fake
+def _(g, y, src, gate, s, dest, p, i, dp, post, top):
+    return (
+        y.new_empty(y.shape, dtype=E5M2),
+        y.new_empty((768, y.size(0)), dtype=E5M2),
+        p.new_empty(p.shape, dtype=torch.bfloat16),
+        p.new_empty(()),
+    )
+
+
+from triton.language.extra.cuda import libdevice
+
+
+@triton.jit
+def _scores(X, W, S, L, Q, B: tl.constexpr, K: tl.constexpr, EARLY: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    j = tl.arange(0, 16)
+    inv = 1.0 / tl.load(S)
+    acc = tl.full((B, 16), 0.0, tl.float32)
+    for k in range(768 // K):
+        d = tl.arange(0, K) + k * K
+        off = i[:, None] * 768 + d[None, :]
+        x = tl.load(X + off)
+        w = tl.load(W + (j[:, None] % 8) * 768 + d[None, :])
+        if EARLY:
+            tl.store(Q + off, tl.maximum(-448.0, tl.minimum(448.0, x.to(tl.float32) * inv)).to(tl.float8e4nv))
+        acc = tl.dot(x, tl.trans(w), acc)
+        if not EARLY:
+            tl.store(Q + off, tl.maximum(-448.0, tl.minimum(448.0, x.to(tl.float32) * inv)).to(tl.float8e4nv))
+    tl.store(L + i[:, None] * 8 + j[None, :], acc, j[None, :] < 8)
+
+
+@triton.jit
+def _order(Q, SRC, Y, Z, N: tl.constexpr, M: tl.constexpr, B: tl.constexpr, D: tl.constexpr, SW: tl.constexpr):
+    r = tl.program_id(SW) * B + tl.arange(0, B)
+    j = tl.program_id(1 - SW) * D + tl.arange(0, D)
+    s = tl.load(SRC + r)
+    x = tl.load(Q + s[:, None] * 768 + j[None, :], s[:, None] < N, 0)
+    tl.store(Y + r[:, None] * 768 + j[None, :], x)
+    tl.store(Z + j[:, None] * M + r[None, :], tl.trans(x))
+
+
+@triton.jit
+def _decide(X, P, G, I, BC, B: tl.constexpr):
+    i = tl.program_id(0) * B + tl.arange(0, B)
+    j = tl.arange(0, 8)
+    pos = i[:, None] * 8 + j[None, :]
+    a = tl.load(X + pos).to(tl.float32)
+    e = libdevice.exp(a - tl.max(a, 1)[:, None])
+    p = e / tl.sum(e, 1)[:, None]
+    gate = tl.max(p, 1)
+    idx = tl.min(tl.where(p == gate[:, None], j[None, :], 8), 1)
+    tl.store(P + pos, p)
+    tl.store(G + i, gate)
+    tl.store(I + i, idx)
+    count = tl.sum((idx[:, None] == j[None, :]).to(tl.int32), 0)
+    tl.store(BC + tl.program_id(0) * 8 + j, count)
+
+
+def _front_fused(m, x, w, scale):
+    n = x.shape[0]
+    size = m.padded_rows(n, 8)
+    nb = n // 128
+    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    scores = x.new_empty(n, 8)
+    p = scale.new_empty(n, 8)
+    g = scale.new_empty(n)
+    _scores[(n // 64,)](x, w, scale, scores, q, 64, 64, 0, num_warps=4, num_stages=4)
+    idx, bc, dest, src, offs, counts, tile = [
+        torch.empty(a, device="cuda", dtype=torch.int32) for a in [n, nb * 8, n, size, 8, 8, size // 128]
+    ]
+    _decide[(nb,)](scores, p, g, idx, bc, 128, num_warps=8)
+    m._dispatch_place_kernel[(size // 128,)](
+        idx,
+        bc,
+        dest,
+        src,
+        offs,
+        counts,
+        tile,
+        n,
+        size,
+        nb,
+        E=8,
+        E_PAD=8,
+        NB_PAD=triton.next_power_of_2(nb),
+        BLOCK=128,
+        TILE=128,
+        num_warps=4,
+    )
+    y = q.new_empty(size, 768)
+    z = q.new_empty(768, size)
+    _order[(6, size // 64)](
+        q.view(torch.uint8), src, y.view(torch.uint8), z.view(torch.uint8), n, size, 64, 128, 1, num_warps=4
+    )
+    return scores, p, g, dest, src, offs, tile, counts, y, z, idx.long()
+
+
+_routefront_seen = set()
+
+
+@torch.library.custom_op("nanogpt_moe::routefront", mutates_args=())
+def _routefront(
+    x: Tensor, w: Tensor, s: Tensor, layer: int
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    import os, sys
+
+    n = x.size(0)
+    assert x.shape == (n, 768) and w.shape == (8, 768) and x.is_contiguous() and w.is_contiguous()
+    assert x.dtype == w.dtype == torch.bfloat16 and s.dtype == torch.float32
+    scores, p, g, dest, src, offs, tile, counts, y, z, idx = _front_fused(sys.modules[__name__], x, w, s)
+    key = (n, layer)
+    if key not in _routefront_seen:
+        assert not torch.cuda.is_current_stream_capturing()
+        ref = x @ w.T
+        assert torch.equal(ref.view(torch.uint8), scores.view(torch.uint8))
+        refp = torch.softmax(ref.float(), dim=-1)
+        rg, ri = refp.max(-1)
+        assert torch.equal(idx, ri) and torch.equal(p.max(-1).indices, ri)
+        assert torch.allclose(p, refp, rtol=1.0e-6, atol=1.0e-8) and torch.equal(g, p.max(-1).values)
+        actual = (dest, src, offs, tile, counts, y, z)
+        route = _moe_dispatch_impl(ri, 8)
+        expected = (*route, *_gather_quant_dual_impl(x, route[1], s))
+        assert all(torch.equal(a.view(torch.uint8), b.view(torch.uint8)) for a, b in zip(actual, expected))
+        os.write(1, f"[routefront check] {x.device.index} {n} {layer} True\n".encode())
+        _routefront_seen.add(key)
+    return p, g, idx, dest, src, offs, tile, counts, y, z
+
+
+@_routefront.register_fake
+def _(x, w, s, layer):
+    n = x.shape[0]
+    size = padded_rows(n, 8)
+
+    def i(k):
+        return x.new_empty(k, dtype=torch.int32)
+
+    return (
+        s.new_empty((n, 8)),
+        s.new_empty(n),
+        x.new_empty(n, dtype=torch.int64),
+        i(n),
+        i(size),
+        i(8),
+        i(size // 128),
+        i(8),
+        x.new_empty((size, 768), dtype=E4M3),
+        x.new_empty((768, size), dtype=E4M3),
+    )
+
+
+_dot_cfg = (128, 128, 128, 264, 2, 0, 0, 8, 3)
+
+
+@triton.jit
+def _dot_dx_kernel(
+    A,
+    B,
+    EXPERT,
+    SCALE,
+    DS,
+    SRC,
+    DL,
+    R,
+    O,
+    M,
+    T,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    SMS: tl.constexpr,
+    FUSE: tl.constexpr,
+    ORDER: tl.constexpr,
+    FLAT: tl.constexpr,
+):
+    count = M // BM * (768 // BN)
+    ds = tl.load(DS)
+    for tile in tl.range(tl.program_id(0), count, SMS, flatten=FLAT):
+        if ORDER:
+            i = tile % (M // BM) * BM
+            j = tile // (M // BM) * BN
+        else:
+            i = tile // (768 // BN) * BM
+            j = tile % (768 // BN) * BN
+        e = tl.load(EXPERT + i // 128)
+        factor = tl.load(SCALE + e) * ds
+        token = tl.load(SRC + i + tl.arange(0, BM))
+        col = j + tl.arange(0, BN)
+        acc = tl.zeros((BM, BN), tl.float32)
+        for k in range(1024 // BK):
+            a = A.load([i, k * BK])
+            b = B.load([e * 768 + j, k * BK])
+            acc = tl.dot(a, tl.trans(b), acc)
+        z = (acc * factor).to(tl.bfloat16).to(tl.float32)
+        if FUSE:
+            e = tl.arange(0, 16)
+            left = tl.load(DL + token[:, None] * 8 + e[None, :], (token[:, None] < T) & (e[None, :] < 8), 0.0)
+            right = tl.load(R + (e[:, None] % 8) * 768 + col[None, :])
+            if FUSE == 1:
+                z = tl.dot(left, right, z)
+            else:
+                z += tl.dot(left, right)
+        tl.store(O + token[:, None] * 768 + col[None, :], z, token[:, None] < T)
+
+
+@triton.jit
+def _dot_add_router(OUT, DL, R, BM: tl.constexpr, BN: tl.constexpr):
+    row = tl.program_id(0) * BM + tl.arange(0, BM)
+    col = tl.program_id(1) * BN + tl.arange(0, BN)
+    off = row[:, None] * 768 + col[None, :]
+    z = tl.load(OUT + off).to(tl.float32)
+    for e in tl.static_range(8):
+        w = tl.load(DL + row * 8 + e).to(tl.float32)
+        v = tl.load(R + e * 768 + col).to(tl.float32)
+        z += w[:, None] * v[None, :]
+    tl.store(OUT + off, z)
+
+
+def dot_dx(a, b, tile, scale, ds, src, dl, r, cfg):
+    bm, bn, bk, sms, fuse, order, flat, w, stages = cfg
+    m = a.size(0)
+    n = dl.size(0)
+    assert m % 128 == n % 32 == 0 and a.shape == (m, 1024) and b.shape == (6144, 1024)
+    assert r.shape == (8, 768) and dl.shape == (n, 8) and src.numel() == m
+    assert all(t.is_contiguous() for t in (a, b, tile, scale, src, dl, r))
+    out = torch.empty((n, 768), device=a.device, dtype=torch.bfloat16)
+    ad = TensorDescriptor.from_tensor(a, [bm, bk])
+    bd = TensorDescriptor.from_tensor(b, [bn, bk])
+    size = m // bm * (768 // bn)
+    stride = sms or size
+    _dot_dx_kernel[(min(size, stride),)](
+        ad,
+        bd,
+        tile,
+        scale,
+        ds,
+        src,
+        dl,
+        r,
+        out,
+        m,
+        n,
+        bm,
+        bn,
+        bk,
+        stride,
+        fuse,
+        order,
+        flat,
+        num_warps=w,
+        num_stages=stages,
+    )
+    if not fuse:
+        _dot_add_router[(n // 32, 6)](out, dl, r, 32, 128, num_warps=1)
+    return out

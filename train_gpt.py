@@ -141,6 +141,11 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
     # Peek, not take: the row pulls for this step's cycle read this batch too. Taken at the end.
     batch = batches.peek(step)
     ngram_table = row_prefetch.ngram
+    from track_1_short.exact_levers import NGRAM_PRESCATTER
+    assert NGRAM_PRESCATTER
+    ngram_table.sign_pool = step_graphs.uncompiled_model.ngram_sign_pool
+    ngram_table.norm_map = step_graphs.uncompiled_model.ng_norm_map
+    ngram_table.current_inputs = batch.inputs
     ngram_slots = row_prefetch.forward_slots(step, batch.ngram_ids)
     # This step's sampled-softmax candidate set starts uploading on its copy stream first, so the copy
     # runs under the flush below (no-op on full-softmax steps).
@@ -158,9 +163,23 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
     launch_reduces = functools.partial(training_manager.optimizer.launch_early_reduces,
                                        do_adam=training_manager.is_adam_step(step),
                                        table_event=row_prefetch.is_update(step)) if RS_EARLY else None
-    ngram_grad = step_graphs.backward(launch_reduces, do_adam=training_manager.is_adam_step(step))
-    ngram_table.accumulate_grad(ngram_slots, step_graphs.hold_ngram_grad(
-        ngram_grad, pending=len(ngram_table.pending), event_this_step=row_prefetch.is_update(step)))
+    # Non-update steps can scatter while the other optimizers run. Join the
+    # side stream before the next replay can overwrite the graph's buffers.
+    event = row_prefetch.is_update(step)
+    side = ngram_table.side
+    enabled = not event
+    if enabled:
+        def scatter(grad):
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                ngram_table.accumulate_grad(ngram_slots, grad)
+            ngram_table.pending_side = True
+    else:
+        scatter = None
+    ngram_grad = step_graphs.backward(launch_reduces, do_adam=training_manager.is_adam_step(step), scatter=scatter)
+    if not enabled:
+        ngram_table.accumulate_grad(ngram_slots, step_graphs.hold_ngram_grad(
+            ngram_grad, pending=len(ngram_table.pending), event_this_step=event))
     sampled_softmax.mark_readers_done()
     row_prefetch.post_prep(step)
     if prefetch_next:
@@ -168,6 +187,10 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
     gathers = training_manager.step_optimizers(step, row_prefetch, DEFERRED_LABELS)
     # lm_head is Adam-updated, i.e. only on Adam steps, so its fp8 copies only change then.
     deferred_gathers.hand_over(gathers, refresh_lm=training_manager.is_adam_step(step))
+    if ngram_table.pending_side:
+        assert not event
+        torch.cuda.current_stream().wait_stream(side)
+        ngram_table.pending_side = False
     batches.take(step)
 
 
@@ -343,6 +366,10 @@ def main():
     # every Adam step there, so every warmup cycle fits the cache; the cadence only changes scalars.
     warmup_prefetch = RowPrefetch(ngram_table, value_embed_pull, warmup_batches, warmup_steps,
                                   training_manager.is_adam_step, prefetch_staging)
+    from track_1_short.exact_levers import NGRAM_PRESCATTER
+    assert NGRAM_PRESCATTER
+    ngram_table.side = torch.cuda.Stream()
+    ngram_table.pending_side = False
     for position, step in enumerate(warmup_steps):
         training_manager.advance_schedule(step)
         deferred_gathers.flush()

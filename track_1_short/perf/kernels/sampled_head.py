@@ -92,8 +92,8 @@ def _negative_copy_add(X, G, TPOS, PPOS, PW, CC, O, XS, GS, COUNTER, T, V, D,
     """Fused exact negative target pass + exact <copy> column reduction + counter advance.
     Reads X once instead of twice, skips dead PPOS/G random reads whenever PW[0] == 0 (Stage 2/3),
     and folds the standalone _advance launch."""
-    pid0 = tl.program_id(0)
-    pid1 = tl.program_id(1)
+    pid0 = tl.program_id(1)
+    pid1 = tl.program_id(0)
     row = pid0 * BT + tl.arange(0, BT)
     d = pid1 * BD + tl.arange(0, BD)
     row64 = row.to(tl.int64)
@@ -172,15 +172,9 @@ def _sampled_head_wg_core(g: torch.Tensor, x: torch.Tensor, tpos: torch.Tensor, 
     _sample_transpose[(triton.cdiv(t // group, 64), triton.cdiv(v, 128))](g, gp, counter, copy_col, t, v, group, True)
     _sample_transpose[(triton.cdiv(t // group, 64), triton.cdiv(d, 128))](x, xp, counter, copy_col, t, d, group, False)
     out_t = torch._scaled_mm(gp, xp.T, scale_a=gs * group, scale_b=xs, out_dtype=torch.float32, use_fast_accum=False)
-    if n_predict == 1:
-        _negative_copy_add[(triton.cdiv(t, 32), triton.cdiv(d, 128))](
-            x, g, tpos, ppos, pw, copy_col, out_t, xs, gs, counter, t, v, d,
-            N=1, STRIDE=SAMPLE_STRIDE, BT=32, BD=128, num_warps=2)
-    else:
-        _negative_add[(triton.cdiv(t, 32), triton.cdiv(d, 128))](x, g, tpos, ppos, copy_col, out_t, xs, gs, t, v, d,
-                                                                 n_predict)
-        _copy_add_advance[(triton.cdiv(t, 128), triton.cdiv(d, 128))](
-            x, g, copy_col, out_t, xs, gs, counter, t, v, d, STRIDE=SAMPLE_STRIDE)
+    _negative_copy_add[(triton.cdiv(d, 64), triton.cdiv(t, 32))](
+        x, g, tpos, ppos, pw, copy_col, out_t, xs, gs, counter, t, v, d,
+        N=n_predict, STRIDE=SAMPLE_STRIDE, BT=32, BD=64, num_warps=1)
     return out_t
 
 

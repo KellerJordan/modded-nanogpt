@@ -179,7 +179,7 @@ class StepGraphs:
             self._self_check(cs)
         self.current = cs
 
-    def backward(self, launch_reduces=None, do_adam: bool = False) -> Tensor:
+    def backward(self, launch_reduces=None, do_adam: bool = False, scatter=None) -> Tensor:
         """Replay the backward and set p.grad as loss.backward() would; returns the n-gram sink gradient.
         launch_reduces (EXACT_LEVERS=rsearly): called once the ANVIL banks' p.grad are set, before the Adam gradient
         accumulation below, so the reduce-scatters it launches wait for the backward alone.
@@ -190,6 +190,8 @@ class StepGraphs:
             p.grad = grad
         if launch_reduces is not None:
             launch_reduces()
+        if scatter is not None:
+            scatter(cs.ngram_grad)
         first, accumulate = [], []
         for p, grad, acc in cs.adam_grads:
             (first if p.grad is None else accumulate).append((acc, grad))

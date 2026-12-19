@@ -41,6 +41,14 @@ G3_STAGES_FWD, G3_STAGES_BWD = 6, 5
 if _HAVE_GLUON:
 
     @_gluon.jit
+    def _tile_id(t, total, columns):
+        # Only permute complete groups; the expert padding adds seven row tiles.
+        span = 16 * columns
+        start = t // span * span
+        mapped = start + (t % 16) * columns + (t % span) // 16
+        return _gl.where(start + span <= total, mapped, t)
+
+    @_gluon.jit
     def _g3_loader(a4_desc, b_desc, aux4_desc, a_smem, b_smem, aux_smem, ready, empty, aux_ready, aux_empty, te_ptr, M, N,
                    BM: _gl.constexpr, BN: _gl.constexpr, BK: _gl.constexpr, KT: _gl.constexpr,
                    STAGES: _gl.constexpr, NUM_SMS: _gl.constexpr, HAS_AUX: _gl.constexpr):
@@ -49,17 +57,18 @@ if _HAVE_GLUON:
         num_tiles = _gl.cdiv(M, BM) * num_pid_n
         HW: _gl.constexpr = BN // 2
         NBYTES: _gl.constexpr = BM * BK + BN * BK
-        AUX_AT: _gl.constexpr = STAGES if STAGES < KT - 1 else KT - 1
+        AUX_AT: _gl.constexpr = STAGES + 5 if STAGES + 5 < KT - 1 else KT - 1
         num_pid_m = _gl.cdiv(M, BM)
         it = 0
         tc = 0
-        e_cur = _gl.load(te_ptr + pid // num_pid_n)               # the expert of the current tile
-        for tile in range(pid, num_tiles, NUM_SMS):
+        e_cur = _gl.load(te_ptr + _tile_id(pid, num_tiles, num_pid_n) // num_pid_n)               # the expert of the current tile
+        for cursor in range(pid, num_tiles, NUM_SMS):
+            tile = _tile_id(cursor, num_tiles, num_pid_n)
             pid_m = tile // num_pid_n
             off_m = pid_m * BM
             off_n = (tile % num_pid_n) * BN
             # the next tile's expert is read NOW (the latency of a global load hides inside the mainloop)
-            e_nxt = _gl.load(te_ptr + _gl.minimum((tile + NUM_SMS) // num_pid_n, num_pid_m - 1))
+            e_nxt = _gl.load(te_ptr + _gl.minimum(_tile_id(cursor + NUM_SMS, num_tiles, num_pid_n) // num_pid_n, num_pid_m - 1))
             off_w = e_cur * N + off_n                             # this expert's rows in the stacked weights
             for ki in range(KT):
                 s = it % STAGES
@@ -241,7 +250,8 @@ if _HAVE_GLUON:
         rm = _g3_rm_init(mma_layout, BN)
         it = 0
         tc = 0
-        for tile in range(pid, num_tiles, NUM_SMS):
+        for cursor in range(pid, num_tiles, NUM_SMS):
+            tile = _tile_id(cursor, num_tiles, num_pid_n)
             pid_m = tile // num_pid_n
             off_m = pid_m * BM + wg * 64
             off_n = (tile % num_pid_n) * BN

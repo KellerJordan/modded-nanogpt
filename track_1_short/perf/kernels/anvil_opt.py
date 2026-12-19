@@ -127,6 +127,8 @@ def gram_tall(X, out, copy=None):
     """out = X^T X (symmetric), X [B, M, K]; with `copy`, also copy = X (bitwise)."""
     B, M, K = X.shape
     bm, bn, bk, nw, ns = _GRAM_CFG[("XTX", K)]
+    if B == 10 and M == 1024:
+        bm, bn, bk, nw, ns = (128, 128, 32, 4, 5)
     n_gram = B * triton.cdiv(K, bm) * triton.cdiv(K, bn)
     grid = (n_gram,)
     common = dict(M=M, K=K, a_stride_b=X.stride(0), a_stride_r=X.stride(1), a_stride_c=X.stride(2),
@@ -223,6 +225,8 @@ def poly_gram(A, alpha, beta, out):
     """out = beta * A + alpha * A @ A (A symmetric [B, M, M])."""
     B, M, _ = A.shape
     bm, bn, bk, nw, ns = _GRAM_CFG[("baAA", M)]
+    if B == 10 and M == 768:
+        bm, bn, bk, nw, ns = (128, 128, 64, 4, 3)
     _pe.ba_plus_cAA_kernel[(B * triton.cdiv(M, bm) * triton.cdiv(M, bn),)](
         A_ptr=A, C_ptr=out, M=M, a_stride_b=A.stride(0), a_stride_r=A.stride(1), a_stride_c=A.stride(2),
         c_stride_b=out.stride(0), c_stride_r=out.stride(1), c_stride_c=out.stride(2), alpha=alpha, beta=beta,
@@ -281,6 +285,8 @@ def _gemm_xb_kernel(xa_desc, b_desc, xe_desc, c_desc, alpha, M, N, K,
 
 def gemm_xb_add(X, B, out, alpha, BM=128, BN=128, BK=64, num_warps=4, num_stages=4):
     Bt, M, N = X.shape
+    if M == 1024 and Bt == 10:
+        BM, BN, BK, num_warps, num_stages = (128, 128, 64, 4, 5)
     assert B.shape == (Bt, N, N) and out.shape == X.shape and X.is_contiguous() and B.is_contiguous() and out.is_contiguous()
     X2, B2, O2 = X.view(Bt * M, N), B.view(Bt * N, N), out.view(Bt * M, N)
     xa = TensorDescriptor.from_tensor(X2, [BM, BK])

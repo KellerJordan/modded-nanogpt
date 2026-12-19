@@ -37,6 +37,7 @@ def setup_distributed() -> DistEnv:
     dist.barrier()
     options = dist.ProcessGroupNCCL.Options()
     options.is_high_priority_stream = True
+    options.config.min_ctas = options.config.max_ctas = 48
     ngram_group = dist.new_group(backend="nccl", pg_options=options)
     # NCCL connects a peer pair on its first message: do it for every pair now, off the clock.
     ones = torch.ones(world_size, dtype=torch.int64, device=device)

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import os
 
 import torch
+from track_1_short.model.mix_op import Mix, mix
 import torch.nn.functional as F
 from torch import Tensor, nn
 
@@ -502,6 +503,8 @@ class GPT(MoEMixin, nn.Module):
         h = F.gelu(F.linear(x, self.mudd_w1[id]))
         y = (F.linear(h, self.mudd_w2[id, :num_coef]) + self.mudd_b2[id, :num_coef]) * self._mudd_scale
         deltas = torch.einsum("btd,kgd->btkg", h, self.mudd_w2g[:num_coef]) * self._mudd_scale
+        if self.training:
+            return y, deltas
         return y.split(1, dim=-1), deltas
 
     def init_mudd_gate(self, model_dim: int):
@@ -863,11 +866,14 @@ class GPT(MoEMixin, nn.Module):
             mlp_in, late_attn_in[0],
         ]
         mu, deltas = self.forward_mudd_grouped(x, id=1, num_coef=len(sources))
-        grouped = lambda t: t.unflatten(-1, (MUDD_GROUPS, -1))  # (B, T, D) -> (B, T, G, D/G)
-        mixed = grouped(x)
-        for k, src in enumerate(sources):
-            mixed = mixed + (mu[k] + deltas[..., k, :]).unsqueeze(-1) * grouped(src)
-        x = mixed.flatten(-2)
+        if self.training:
+            x = mix(x,mu,deltas,sources,0,5)
+        else:
+            grouped = lambda t: t.unflatten(-1, (MUDD_GROUPS, -1))  # (B, T, D) -> (B, T, G, D/G)
+            mixed = grouped(x)
+            for k, src in enumerate(sources):
+                mixed = mixed + (mu[k] + deltas[..., k, :]).unsqueeze(-1) * grouped(src)
+            x = mixed.flatten(-2)
 
         loss_per_token = self._loss(norm(x), input_seq, target_seq, seqlens, mtp_weights, prefix_weight,
                                     schedule_cfg.sampled_loss)
@@ -949,9 +955,8 @@ class GPT(MoEMixin, nn.Module):
                 slots = slice(start, start + len(layers))
                 start += len(layers)
                 qk_dim, v_dim = self.attn_qk_dim(layers[0]), self.attn_v_dim(layers[0])
-                qk = qk_heads[slots, :, :qk_dim].reshape(len(layers), 2 * H * qk_dim, dim)
-                v = v_heads[slots, :, :v_dim].reshape(len(layers), H * v_dim, dim)
-                self.attn_fp8[group].refresh(qk, v)
+                from track_1_short.model.strided_bank import refresh
+                refresh(self.attn_fp8[group],qk_heads[slots],v_heads[slots],qk_dim,v_dim,(128, 4096, 8, 64, 64, 8, 1))
 
     @staticmethod
     def _refresh_delayed_scale(amax_buf, scale_buf, gain, floor):
@@ -992,23 +997,9 @@ class GPT(MoEMixin, nn.Module):
         quantize_mlp_weights_dual(down_weights, self._mlp_down_scales, self._mlp_down_partial_amax,
                                   row=self._mlp_down_f8_row, col_t=self._mlp_down_f8.transpose(1, 2), update_scales=not exact)
 
-        # Scales derived from them. In-place, so every consumer keeps reading the same tensors.
-        torch.mul(self._mlp_up_scales, FP8_MLP_X_SCALE, out=self._mlp_up_dequant)
-        torch.mul(self._mlp_down_scales, FP8_GRAD_SCALE, out=self._mlp_dq_bwd)
-        self._refresh_delayed_scale(self._mlp_post_amax, self._mlp_post_scales, FP8_POST_HEADROOM / e4m3_max, 1e-6)
-        self._refresh_delayed_scale(self._mlp_dpre_amax, self._mlp_dpre_scales, FP8_DPRE_HEADROOM / e5m2_max, 1e-12)
-        # MoE: the experts' delayed activation scales (their weight caches are refreshed by their owners,
-        # quantize_moe_local, right after the bank's update).
-        self._refresh_delayed_scale(self._moe_post_amax, self._moe_post_scales, FP8_POST_HEADROOM / e4m3_max, 1e-6)
-        self._refresh_delayed_scale(self._moe_dpre_amax, self._moe_dpre_scales, FP8_DPRE_HEADROOM / e5m2_max, 1e-12)
-
-        # Post-lambda folded into the down-projection scale (bf16-rounded, as the forward uses it): a slot folds
-        # its layer's, the parallel slot layer 8's (_mlp_fold_src). The last layer's slot never folds (its
-        # post-lambda is mu[13]): it reads the appended 1.
-        post_lambdas = self.post_lambdas[:, 1].bfloat16().float()
-        self._mlp_fold_p.copy_(torch.cat([post_lambdas, post_lambdas.new_ones(1)]).index_select(0, self._mlp_fold_src))
-        torch.mul(self._mlp_down_scales, self._mlp_fold_p, out=self._mlp_down_scales_folded)
-        torch.mul(self._mlp_dq_bwd, self._mlp_fold_p, out=self._mlp_dq_bwd_folded)
+        from track_1_short.model.delayed_refresh import refresh
+        assert (FP8_MLP_X_SCALE,FP8_GRAD_SCALE,FP8_POST_HEADROOM,FP8_DPRE_HEADROOM)==(1/16,1/64,1.03,1.25)
+        refresh(self)
 
     def quantize_moe_local(self):
         """MoE: this rank's expert matrices, from the shard its optimizer just updated in place. The exact-scale
