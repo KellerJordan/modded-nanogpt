@@ -958,6 +958,12 @@ def anvil_bank_update(bank: AnvilBank):
         if pmode == "ozl":
             from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536
             v_chunk = polar_ozl_s65536(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_fy":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536_fusedy
+            v_chunk = polar_ozl_s65536_fusedy(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_bf16l":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_bf16l
+            v_chunk = polar_ozl_bf16l(x, margin=bank.margin, tag=bank.label)
         elif pmode == "ps3":
             from track_1_short.perf.kernels.ozl_polar import polar_ps3
             v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label)

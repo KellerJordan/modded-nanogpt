@@ -126,6 +126,90 @@ def _split_diag_scale_k(G, Diag, Oh, Ol, B, N, S: tl.constexpr, BK: tl.constexpr
     tl.store(Ol + idx, vl, mask=mk)
 
 
+@triton.jit
+def _split_diag_bf16l_k(G, Diag, Oh, Ol_bf, B, N, BK: tl.constexpr):
+    idx = tl.program_id(0) * BK + tl.arange(0, BK)
+    tot = B * N * N
+    mk = idx < tot
+    v = tl.load(G + idx, mask=mk, other=0.0)
+    nn = N * N
+    rem = idx % nn
+    row = rem // N
+    col = rem % N
+    bi = idx // nn
+    d = tl.load(Diag + bi * N + row, mask=mk, other=0.0)
+    v = tl.where(row == col, d, v)
+    vh = v.to(tl.float16)
+    vl = (v - vh.to(tl.float32)).to(tl.bfloat16)
+    tl.store(Oh + idx, vh, mask=mk)
+    tl.store(Ol_bf + idx, vl, mask=mk)
+
+
+@triton.jit
+def _oz2_s65536_bk(Ah, Al, Bmat, Out, N, INV_S, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GM: tl.constexpr):
+    """Single-launch fused Y = (G0_h + G0_l * INV_S) @ B1 with separate FP32 accumulators (M15)."""
+    pid = tl.program_id(0)
+    np_m = tl.cdiv(N, BM)
+    np_n = tl.cdiv(N, BN)
+    tiles = np_m * np_n
+    bi = pid // tiles
+    t = pid % tiles
+    np_g = GM * np_n
+    gid = t // np_g
+    first_m = gid * GM
+    gm_sz = min(np_m - first_m, GM)
+    pm = first_m + ((t % np_g) % gm_sz)
+    pn = (t % np_g) // gm_sz
+    om = pm * BM + tl.arange(0, BM)
+    on = pn * BN + tl.arange(0, BN)
+    sb = bi * N * N
+    ah_acc = tl.zeros((BM, BN), dtype=tl.float32)
+    al_acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, N, BK):
+        ok = k + tl.arange(0, BK)
+        mk_a = (om[:, None] < N) & (ok[None, :] < N)
+        mk_b = (ok[:, None] < N) & (on[None, :] < N)
+        ah = tl.load(Ah + sb + om[:, None] * N + ok[None, :], mask=mk_a, other=0.0)
+        al = tl.load(Al + sb + om[:, None] * N + ok[None, :], mask=mk_a, other=0.0)
+        bv = tl.load(Bmat + sb + ok[:, None] * N + on[None, :], mask=mk_b, other=0.0)
+        ah_acc = tl.dot(ah, bv, ah_acc)
+        al_acc = tl.dot(al, bv, al_acc)
+    tl.store(Out + sb + om[:, None] * N + on[None, :], (ah_acc + al_acc * INV_S).to(tl.float16),
+             mask=(om[:, None] < N) & (on[None, :] < N))
+
+
+@triton.jit
+def _oz2_bf16l_bk(Ah, Al_bf, Bmat, Out, N, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GM: tl.constexpr):
+    """Single-launch fused Y = (G0_h + G0_l_bf16) @ B1 (M15: 0/576 overshoot, zero subnormal underflow)."""
+    pid = tl.program_id(0)
+    np_m = tl.cdiv(N, BM)
+    np_n = tl.cdiv(N, BN)
+    tiles = np_m * np_n
+    bi = pid // tiles
+    t = pid % tiles
+    np_g = GM * np_n
+    gid = t // np_g
+    first_m = gid * GM
+    gm_sz = min(np_m - first_m, GM)
+    pm = first_m + ((t % np_g) % gm_sz)
+    pn = (t % np_g) // gm_sz
+    om = pm * BM + tl.arange(0, BM)
+    on = pn * BN + tl.arange(0, BN)
+    sb = bi * N * N
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, N, BK):
+        ok = k + tl.arange(0, BK)
+        mk_a = (om[:, None] < N) & (ok[None, :] < N)
+        mk_b = (ok[:, None] < N) & (on[None, :] < N)
+        ah = tl.load(Ah + sb + om[:, None] * N + ok[None, :], mask=mk_a, other=0.0)
+        al = tl.load(Al_bf + sb + om[:, None] * N + ok[None, :], mask=mk_a, other=0.0)
+        bv = tl.load(Bmat + sb + ok[:, None] * N + on[None, :], mask=mk_b, other=0.0)
+        acc = tl.dot(ah, bv, acc)
+        acc = tl.dot(al, bv.to(tl.bfloat16), acc)
+    tl.store(Out + sb + om[:, None] * N + on[None, :], acc.to(tl.float16),
+             mask=(om[:, None] < N) & (on[None, :] < N))
+
+
 _BUFS: dict[tuple, dict[str, torch.Tensor]] = {}
 
 
@@ -191,6 +275,102 @@ def polar_ozl_s65536(X: torch.Tensor, margin: float = 1.05, eps: float = 1e-6, t
         _gemm_symmetric_fused_out(w2[src], w2[src], w2[dst], C=w2[add], alpha=float(a), beta=float(b), diag=float(c))
     B2 = w2[_PS3_55[1][1][-1][0]]
     # Theorem 1 exact aligned order (full non-symmetric)
+    if tall:
+        _gemm(B1, B2, out=G0h, tuned=False)
+        _gemm(xn, G0h, out=ox, tuned=False)
+    else:
+        _gemm(B2, B1, out=G0h, tuned=False)
+        _gemm(G0h, xn, out=ox, tuned=False)
+    return ox
+
+
+def polar_ozl_bf16l(X: torch.Tensor, margin: float = 1.05, eps: float = 1e-6, tag: str = "") -> torch.Tensor:
+    """Single-pass Polar-Ozaki-Lite with BF16 G0_l and single-launch fused Triton Y (M15: 0/576, best val 5.4477)."""
+    _ensure_quack()
+    B, M, N = X.shape
+    tall = M > N
+    n = N if tall else M
+    buf = _get_bufs(("ozl_bf16l", tag, B, M, N, X.device.index), B, M, N, X.device, need_ozl=True)
+    if "G0l_bf" not in buf:
+        buf["G0l_bf"] = torch.empty((B, n, n), device=X.device, dtype=torch.bfloat16)
+    xn, ox, rs, sd = buf["xn"], buf["ox"], buf["rs"], buf["sd"]
+    G32, G0h, G0l_bf, w1, w2 = buf["G32"], buf["G0h"], buf["G0l_bf"], buf["w1"], buf["w2"]
+    ntile = min(1024, triton.next_power_of_2(n))
+    if tall:
+        _col_sq_sum_k[(triton.cdiv(N, 64), B)](X, rs, M, N, BM=32, BN=64)
+        _scale_cast_diag_tall_k[(triton.cdiv(M, 32), triton.cdiv(N, 64), B)](X, rs, xn, sd, M, N, eps, margin, BM=32, BN=64, NTILE=ntile)
+        _gemm_symmetric(xn.mT, xn, out=G32)
+    else:
+        bk = 512 if N <= 1024 else 1024
+        _row_sq_sum_k[(M, B)](X, rs, M, N, BK=bk)
+        _scale_cast_diag_wide_k[(M, B)](X, rs, xn, sd, M, N, eps, margin, BK=bk, NTILE=ntile)
+        _gemm_symmetric(xn, xn.mT, out=G32)
+    _split_diag_bf16l_k[(triton.cdiv(B * n * n, 1024),)](G32, sd, G0h, G0l_bf, B, n, BK=1024)
+    w0_w = False
+    for dst, src, add, a, b, c in _PS3_55[0][1]:
+        st = G0h if (src == 0 and not w0_w) else w1[src]
+        at = G0h if (add == 0 and not w0_w) else w1[add]
+        _gemm_symmetric_fused_out(st, st, w1[dst], C=at, alpha=float(a), beta=float(b), diag=float(c))
+        if dst == 0:
+            w0_w = True
+    B1 = w1[_PS3_55[0][1][-1][0]]
+    if "Y" not in buf:
+        buf["Y"] = torch.empty((B, n, n), device=X.device, dtype=torch.float16)
+    bm = 64 if n <= 512 else 128
+    bn = 64 if n <= 512 else 128
+    grid_y = (B * triton.cdiv(n, bm) * triton.cdiv(n, bn),)
+    _oz2_bf16l_bk[grid_y](G0h, G0l_bf, B1, buf["Y"], n, BM=bm, BN=bn, BK=64, GM=8, num_warps=4 if n <= 512 else 8, num_stages=3)
+    _gemm_symmetric(B1, buf["Y"], out=w2[0])
+    for dst, src, add, a, b, c in _PS3_55[1][1]:
+        _gemm_symmetric_fused_out(w2[src], w2[src], w2[dst], C=w2[add], alpha=float(a), beta=float(b), diag=float(c))
+    B2 = w2[_PS3_55[1][1][-1][0]]
+    if tall:
+        _gemm(B1, B2, out=G0h, tuned=False)
+        _gemm(xn, G0h, out=ox, tuned=False)
+    else:
+        _gemm(B2, B1, out=G0h, tuned=False)
+        _gemm(G0h, xn, out=ox, tuned=False)
+    return ox
+
+
+def polar_ozl_s65536_fusedy(X: torch.Tensor, margin: float = 1.05, eps: float = 1e-6, tag: str = "", S: float = 65536.0) -> torch.Tensor:
+    """Single-pass Polar-Ozaki-Lite (S=65536) with single-launch fused Triton Y (saves 1 launch & Y32 DRAM round-trip)."""
+    _ensure_quack()
+    B, M, N = X.shape
+    tall = M > N
+    n = N if tall else M
+    buf = _get_bufs(("ozl_fy", tag, B, M, N, X.device.index), B, M, N, X.device, need_ozl=True)
+    xn, ox, rs, sd = buf["xn"], buf["ox"], buf["rs"], buf["sd"]
+    G32, G0h, G0l, w1, w2 = buf["G32"], buf["G0h"], buf["G0l"], buf["w1"], buf["w2"]
+    ntile = min(1024, triton.next_power_of_2(n))
+    if tall:
+        _col_sq_sum_k[(triton.cdiv(N, 64), B)](X, rs, M, N, BM=32, BN=64)
+        _scale_cast_diag_tall_k[(triton.cdiv(M, 32), triton.cdiv(N, 64), B)](X, rs, xn, sd, M, N, eps, margin, BM=32, BN=64, NTILE=ntile)
+        _gemm_symmetric(xn.mT, xn, out=G32)
+    else:
+        bk = 512 if N <= 1024 else 1024
+        _row_sq_sum_k[(M, B)](X, rs, M, N, BK=bk)
+        _scale_cast_diag_wide_k[(M, B)](X, rs, xn, sd, M, N, eps, margin, BK=bk, NTILE=ntile)
+        _gemm_symmetric(xn, xn.mT, out=G32)
+    _split_diag_scale_k[(triton.cdiv(B * n * n, 1024),)](G32, sd, G0h, G0l, B, n, S=S, BK=1024)
+    w0_w = False
+    for dst, src, add, a, b, c in _PS3_55[0][1]:
+        st = G0h if (src == 0 and not w0_w) else w1[src]
+        at = G0h if (add == 0 and not w0_w) else w1[add]
+        _gemm_symmetric_fused_out(st, st, w1[dst], C=at, alpha=float(a), beta=float(b), diag=float(c))
+        if dst == 0:
+            w0_w = True
+    B1 = w1[_PS3_55[0][1][-1][0]]
+    if "Y" not in buf:
+        buf["Y"] = torch.empty((B, n, n), device=X.device, dtype=torch.float16)
+    bm = 64 if n <= 512 else 128
+    bn = 64 if n <= 512 else 128
+    grid_y = (B * triton.cdiv(n, bm) * triton.cdiv(n, bn),)
+    _oz2_s65536_bk[grid_y](G0h, G0l, B1, buf["Y"], n, 1.0 / S, BM=bm, BN=bn, BK=64, GM=8, num_warps=4 if n <= 512 else 8, num_stages=3)
+    _gemm_symmetric(B1, buf["Y"], out=w2[0])
+    for dst, src, add, a, b, c in _PS3_55[1][1]:
+        _gemm_symmetric_fused_out(w2[src], w2[src], w2[dst], C=w2[add], alpha=float(a), beta=float(b), diag=float(c))
+    B2 = w2[_PS3_55[1][1][-1][0]]
     if tall:
         _gemm(B1, B2, out=G0h, tuned=False)
         _gemm(xn, G0h, out=ox, tuned=False)
