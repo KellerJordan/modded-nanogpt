@@ -413,6 +413,23 @@ def main():
         uncompiled_model.canon_mask.zero_()
         model.zero_grad(set_to_none=True)
         model.load_state_dict(initial_state["model"])
+        _run_seed = int(rates["seed"]) if "seed" in rates else args.train_seed
+        if "seed" in rates and _run_seed != args.train_seed:
+            torch.manual_seed(_run_seed)
+            _tmp = GPT(
+                vocab_size=50257, num_layers=11, num_heads=4, head_dim=128, model_dim=512,
+                max_seq_len=128, ngram_dim=NGRAM_DIM, world_size=env.world_size, rank=env.rank,
+                device=torch.device("cpu"),
+            )
+            _tmp.cast_matrix_weights_bf16()
+            with torch.no_grad():
+                _tp = dict(_tmp.named_parameters())
+                for _k, _p in uncompiled_model.named_parameters():
+                    if _k in _tp:
+                        _p.copy_(_tp[_k].to(_p.dtype))
+                uncompiled_model.ngram_sign_pool.copy_(_tmp.ngram_sign_pool)
+            dist.broadcast(uncompiled_model.ngram_sign_pool, src=0)
+            del _tmp, _tp
         training_manager.reset(initial_state["optimizer"])
         screening.apply_rates(training_manager, rates, study)
         ngram_table.reset()  # the shard, its Adam state, the live cycle and any unapplied gradient
@@ -586,7 +603,7 @@ def main():
         gc.unfreeze()
         row_prefetch.close()
         if env.master_process:
-            screening.record(study, os.environ["SCREEN_SERIES"], rates, args.train_seed,
+            screening.record(study, os.environ["SCREEN_SERIES"], rates, _run_seed,
                              training_schedule, float(val_loss), training_time_ms)
         dist.barrier()
         del tail_averages, batches, row_prefetch, canon_mask_builder, val_prefetch
