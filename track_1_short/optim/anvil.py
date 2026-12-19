@@ -479,7 +479,7 @@ class AnvilAndAdam:
                 beta2=cfg.beta2,
                 split_baddbmm=chunk_shape[-2] >= SPLIT_BADDBMM_MIN_ROWS,
                 red_dim=-1 if chunk_shape[-2] >= chunk_shape[-1] else -2,
-                margin=MOE_ANVIL_MARGIN if cfg.label == "moe_bank" else FROBENIUS_MARGIN,
+                margin=MOE_ANVIL_MARGIN if cfg.label == "moe_bank" else (float(os.environ.get("MLP_MARGIN_OVERRIDE", str(FROBENIUS_MARGIN))) if cfg.label == "mlp_bank" else FROBENIUS_MARGIN),
             )
 
     def live_bank_state(self, label: str) -> dict[str, Tensor]:
@@ -971,6 +971,9 @@ def anvil_bank_update(bank: AnvilBank):
             from track_1_short.perf.kernels.ozl_polar import polar_ps3
             v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label, use_64=True)
         elif pmode == "ps3_64_moe" and bank.label == "moe_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label, use_64=True)
+        elif pmode == "ps3_64_moe_mlp" and bank.label in ("moe_bank", "mlp_bank"):
             from track_1_short.perf.kernels.ozl_polar import polar_ps3
             v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label, use_64=True)
         elif pmode == "ps3_moe" and bank.label == "moe_bank":

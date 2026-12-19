@@ -135,14 +135,15 @@ def run(a, b, sa, sb, fast, dt, out=None):
 
     shape = (a.size(0), b.size(1), a.size(1), codes[a.dtype], codes[b.dtype], dt, int(fast))
 
-    if a.is_contiguous() and b.T.is_contiguous() and shape in long_cfg and out is None:
+    if a.is_contiguous() and b.T.is_contiguous() and shape in long_cfg and (out is None or long_cfg[shape][0] == 0):
         global long_handle, long_work
         if long_handle is None:
             long_handle = init("")
             long_work = torch.empty(64 << 20, dtype=torch.uint8, device=a.device)
         swap, idx = long_cfg[shape]
         u, v, s, t = (b.T, a, sb, sa) if swap else (a, b.T, sa, sb)
-        dest = a.new_empty((u.size(0), v.size(0)), dtype=torch.bfloat16)
+        dest = out if (out is not None and swap == 0) else a.new_empty((u.size(0), v.size(0)), dtype=torch.bfloat16)
+        assert dest.is_contiguous()
         fn, ids, end = plan(long_handle, long_work, u, v, s, t, dest, False)
         try:
             assert idx in ids
@@ -437,3 +438,28 @@ choices.update({
     (49152, 14336, 512, 28, 28, 28, 1): 6,
     (49152, 24576, 512, 28, 28, 28, 1): 6,
 })
+
+
+# mog-v4: 17 verified err=0.00000 wgrad fast=0 wins (swap=0 works with out=bank_grad too!)
+_v4_long = {
+    (512, 512, 32768, 28, 28, 14, 0): (0, 0),
+    (768, 512, 32768, 28, 28, 14, 0): (0, 7),
+    (1024, 512, 32768, 28, 28, 14, 0): (0, 2),
+    (1536, 512, 32768, 28, 28, 14, 0): (0, 0),
+    (2048, 512, 32768, 29, 28, 14, 0): (0, 0),
+    (512, 512, 40960, 28, 28, 14, 0): (0, 1),
+    (768, 512, 40960, 28, 28, 14, 0): (0, 6),
+    (1024, 512, 40960, 28, 28, 14, 0): (0, 0),
+    (1536, 512, 40960, 28, 28, 14, 0): (0, 2),
+    (2048, 512, 40960, 28, 29, 14, 0): (0, 0),
+    (2048, 512, 40960, 29, 28, 14, 0): (0, 0),
+    (512, 512, 49152, 28, 28, 14, 0): (0, 0),
+    (768, 512, 49152, 28, 28, 14, 0): (0, 4),
+    (1024, 512, 49152, 28, 28, 14, 0): (0, 0),
+    (1536, 512, 49152, 28, 28, 14, 0): (0, 0),
+    (2048, 512, 49152, 28, 29, 14, 0): (0, 0),
+    (2048, 512, 49152, 29, 28, 14, 0): (0, 0),
+}
+long_cfg.update(_v4_long)
+for _k in _v4_long:
+    choices.pop(_k, None)
