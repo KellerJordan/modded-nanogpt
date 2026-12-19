@@ -171,7 +171,8 @@ def _sampled_head_wg_core(g: torch.Tensor, x: torch.Tensor, tpos: torch.Tensor, 
     xp = torch.empty((d, t // group), device=x.device, dtype=x.dtype)
     _sample_transpose[(triton.cdiv(t // group, 64), triton.cdiv(v, 128))](g, gp, counter, copy_col, t, v, group, True)
     _sample_transpose[(triton.cdiv(t // group, 64), triton.cdiv(d, 128))](x, xp, counter, copy_col, t, d, group, False)
-    out_t = torch._scaled_mm(gp, xp.T, scale_a=gs * group, scale_b=xs, out_dtype=torch.float32, use_fast_accum=False)
+    from track_1_short.perf.kernels.selected_lt import selected_mm
+    out_t = selected_mm(gp, xp.T, scale_a=gs * group, scale_b=xs, out_dtype=torch.float32, use_fast_accum=False)
     _negative_copy_add[(triton.cdiv(d, 64), triton.cdiv(t, 32))](
         x, g, tpos, ppos, pw, copy_col, out_t, xs, gs, counter, t, v, d,
         N=n_predict, STRIDE=SAMPLE_STRIDE, BT=32, BD=64, num_warps=1)
@@ -219,8 +220,9 @@ def ce_backward(grad_input, w_t, x_f8, x_s, w_s, grad_s, n_predict, copy_col, ta
     grad_scale = grad_input.new_tensor(grad_s, dtype=torch.float32)
     pw = (grad_input.new_ones((1,), dtype=torch.float32) if prefix_weight is None
           else prefix_weight.reshape(1).to(torch.float32).contiguous())
-    grad_x = torch._scaled_mm(grad_input, w_t.T, out_dtype=torch.bfloat16, scale_a=grad_scale, scale_b=w_scale,
-                              use_fast_accum=False)
+    from track_1_short.perf.kernels.selected_lt import selected_mm
+    grad_x = selected_mm(grad_input, w_t.T, out_dtype=torch.bfloat16, scale_a=grad_scale, scale_b=w_scale,
+                         use_fast_accum=False)
     if vocab_pos is not None:
         grad_w = torch.ops.nanogpt.sampled_head_wg_densify(
             grad_input, x_f8, target_pos, prefix_pos, pw, copy_col, vocab_pos, x_scale, grad_scale, COUNTER,

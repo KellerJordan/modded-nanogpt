@@ -519,7 +519,7 @@ if _HAVE_GLUON:
         N = b_f8.shape[0]
         BM, BNP, BK = 128, 128, _G3PP_BK
         nblk = N // BNP
-        qn = min(6, M // BM)          # CTAs per column block (6 with N=2816 on 132 SMs)
+        qn = max(1, min(_G3_NUM_SMS[0] // nblk, M // BM))  # 6 for N=2816, 8 for N=2048 on 132 SMs
         a4 = _g3_desc(_g3_perm4(a_f8), [BM // 16, 2, 8, BK], _gl.float8e4nv)
         b_d = _g3_desc(b_f8, [BNP, BK], _gl.float8e4nv)
         row4 = _g3_desc(_g3_perm4(out_row), [4, 2, 8, BNP], _gl.float8e4nv)

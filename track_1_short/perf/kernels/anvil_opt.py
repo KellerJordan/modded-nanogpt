@@ -127,7 +127,11 @@ def gram_tall(X, out, copy=None):
     """out = X^T X (symmetric), X [B, M, K]; with `copy`, also copy = X (bitwise)."""
     B, M, K = X.shape
     bm, bn, bk, nw, ns = _GRAM_CFG[("XTX", K)]
-    if B == 10 and M == 1024:
+    if B == 10 and M == 1024 and K == 512:
+        bm, bn, bk, nw, ns = (128, 128, 64, 8, 4)
+    elif B == 8 and M == 2048 and K == 512:
+        bm, bn, bk, nw, ns = (128, 128, 64, 4, 4)
+    elif B == 10 and M == 1024:
         bm, bn, bk, nw, ns = (128, 128, 32, 4, 5)
     n_gram = B * triton.cdiv(K, bm) * triton.cdiv(K, bn)
     grid = (n_gram,)
@@ -227,6 +231,10 @@ def poly_gram(A, alpha, beta, out):
     bm, bn, bk, nw, ns = _GRAM_CFG[("baAA", M)]
     if B == 10 and M == 768:
         bm, bn, bk, nw, ns = (128, 128, 64, 4, 3)
+    elif B == 10 and M == 512:
+        bm, bn, bk, nw, ns = (64, 128, 64, 4, 4)
+    elif B == 8 and M == 512:
+        bm, bn, bk, nw, ns = (128, 128, 32, 4, 4)
     _pe.ba_plus_cAA_kernel[(B * triton.cdiv(M, bm) * triton.cdiv(M, bn),)](
         A_ptr=A, C_ptr=out, M=M, a_stride_b=A.stride(0), a_stride_r=A.stride(1), a_stride_c=A.stride(2),
         c_stride_b=out.stride(0), c_stride_r=out.stride(1), c_stride_c=out.stride(2), alpha=alpha, beta=beta,

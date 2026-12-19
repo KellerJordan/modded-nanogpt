@@ -149,11 +149,11 @@ def flat_backward(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n, h, d = q.shape
     dv = v.size(-1)
-    tokens = n * h // 6
-    assert d == 64 and (h, dv) in ((3, 128), (6, 64)) and q.shape == k.shape and g.shape == v.shape == y.shape
+    tokens = n if h == 4 else n * h // 6
+    assert d == 64 and (h, dv) in ((3, 128), (6, 64), (4, 64), (4, 128)) and q.shape == k.shape and g.shape == v.shape == y.shape
     assert v.shape[:2] == q.shape[:2] and l.shape == (h, n) and l.dtype == torch.float32 and l.is_contiguous()
     assert all(x.dtype == torch.bfloat16 for x in (q, k, v, g, y)) and cu.dtype == torch.int32 and cu.is_contiguous()
-    pair, p0, p1, edge, bsize = flat_cfg[tokens, dv]
+    pair, p0, p1, edge, bsize = (flat_cfg_h4 if h == 4 else flat_cfg)[tokens, dv]
     assert window == {16384: 128, 32768: 256, 49152: 384, 40960: 640}[tokens]
     s = saved if saved.numel() else torch.empty(2 * n, device=q.device, dtype=torch.int32)
     delta = torch.empty_like(l)
@@ -355,11 +355,11 @@ def online_attention(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n, h, d = q.shape
     dv = v.size(-1)
-    tokens = n * h // 6
-    assert d == 64 and (h, dv) in ((3, 128), (6, 64)) and k.shape == q.shape and v.shape[:2] == q.shape[:2]
+    tokens = n if h == 4 else n * h // 6
+    assert d == 64 and (h, dv) in ((3, 128), (6, 64), (4, 64), (4, 128)) and k.shape == q.shape and v.shape[:2] == q.shape[:2]
     assert all(t.dtype == torch.bfloat16 for t in (q, k, v)) and cu.dtype == torch.int32 and cu.is_contiguous()
     assert (fw, bw) == {16384: (128, 128), 32768: (384, 256), 49152: (640, 384), 40960: (640, 640)}[tokens]
-    kind, (m, b, w, st, order, prune, rev), bs = fw_cfg[tokens, dv]
+    kind, (m, b, w, st, order, prune, rev), bs = (fw_cfg_h4 if h == 4 else fw_cfg)[tokens, dv]
     assert n % m == 0 and m % b == 0 and fw % b == 0
     s = torch.empty(2 * n, device=q.device, dtype=torch.int32)
     y = torch.empty_like(v, memory_format=torch.contiguous_format)
@@ -458,3 +458,24 @@ def _(q, k, v, cu, maxlen, scale, fw, bw):
         q.new_empty((q.size(1), q.size(0)), dtype=torch.float32),
         cu.new_empty(2 * q.size(0)),
     )
+
+
+# mog-v3: H=4 winning configs vs FA3 on H100 (err <= 0.005 verified)
+flat_cfg_h4 = {
+    (16384, 64):  (((64, 32, 4, 3, 0), (64, 32, 4, 3, 0)), 1, 1, 0, 256),
+    (16384, 128): (((64, 64, 4, 2, 1), (64, 64, 4, 2, 1)), 1, 1, 0, 256),
+    (32768, 64):  (((64, 64, 4, 3, 0), (64, 64, 4, 3, 0)), 1, 1, 0, 1024),
+    (32768, 128): (((64, 64, 4, 2, 1), (64, 64, 4, 2, 1)), 1, 1, 0, 1024),
+    (40960, 64):  (((64, 64, 4, 3, 0), (64, 64, 4, 3, 0)), 1, 1, 0, 1024),
+    (49152, 64):  (((64, 32, 4, 3, 1), (64, 32, 4, 3, 1)), 1, 1, 0, 1024),
+    (49152, 128): (((64, 64, 4, 2, 1), (64, 64, 4, 2, 1)), 1, 1, 0, 1024),
+}
+
+fw_cfg_h4 = {
+    (16384, 64):  ["p76", [64, 64, 4, 3, 1, 1, 0], 256],
+    (16384, 128): ["p76", [64, 32, 4, 3, 0, 1, 0], 256],
+    (32768, 64):  ["p76", [64, 64, 4, 3, 1, 1, 0], 1024],
+    (32768, 128): ["p76", [64, 32, 4, 3, 0, 1, 0], 1024],
+    (40960, 64):  ["p76", [64, 64, 4, 3, 1, 1, 0], 1024],
+    (49152, 64):  ["p76", [64, 64, 4, 3, 1, 1, 0], 1024],
+}
