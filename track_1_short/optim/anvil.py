@@ -967,6 +967,12 @@ def anvil_bank_update(bank: AnvilBank):
         elif pmode == "ps3":
             from track_1_short.perf.kernels.ozl_polar import polar_ps3
             v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ps3_64":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label, use_64=True)
+        elif pmode == "ps3_64_moe" and bank.label == "moe_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label, use_64=True)
         elif pmode == "ps3_moe" and bank.label == "moe_bank":
             from track_1_short.perf.kernels.ozl_polar import polar_ps3
             v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label)

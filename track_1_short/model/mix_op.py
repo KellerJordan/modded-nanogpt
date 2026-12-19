@@ -14,7 +14,7 @@ def mix(x, mu, d, src, gate, lanes):
         z = w.unsqueeze(-1) * s.unflatten(-1, (groups, 64))
         k = j % lanes
         xs[k] = z if xs[k] is None else xs[k] + z
-    return sum(xs[1:], xs[0]).flatten(-2)
+    return sum((t for t in xs[1:] if t is not None), xs[0]).flatten(-2)
 
 
 class Mix(torch.autograd.Function):

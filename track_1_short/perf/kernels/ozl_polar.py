@@ -18,6 +18,7 @@ import triton.language as tl
 
 _QUACK_READY = False
 _PS3_55 = None
+_PS3_64 = None
 _gemm_symmetric = None
 _gemm_symmetric_fused_out = None
 _gemm = None
@@ -25,15 +26,16 @@ _gemm_add = None
 
 
 def _ensure_quack():
-    global _QUACK_READY, _PS3_55, _gemm_symmetric, _gemm_symmetric_fused_out, _gemm, _gemm_add
+    global _QUACK_READY, _PS3_55, _PS3_64, _gemm_symmetric, _gemm_symmetric_fused_out, _gemm, _gemm_add
     if _QUACK_READY:
         return
     if "/opt/polar-switch" not in sys.path:
         sys.path.insert(0, "/opt/polar-switch")
-    from polar_switch.coefficients import PS3_55
+    from polar_switch.coefficients import PS3_55, PS3_64
     from polar_switch.gemm_symmetric_fused import gemm_symmetric_fused_out
     from quack.gemm_interface import gemm, gemm_add, gemm_symmetric
     _PS3_55 = PS3_55
+    _PS3_64 = PS3_64
     _gemm_symmetric = gemm_symmetric
     _gemm_symmetric_fused_out = gemm_symmetric_fused_out
     _gemm = gemm
@@ -380,13 +382,14 @@ def polar_ozl_s65536_fusedy(X: torch.Tensor, margin: float = 1.05, eps: float = 
     return ox
 
 
-def polar_ps3(X: torch.Tensor, margin: float = 1.05, eps: float = 1e-6, tag: str = "") -> torch.Tensor:
-    """Two-pass native CuTeDSL PS3-55 (BF16-IO, FP16 internal)."""
+def polar_ps3(X: torch.Tensor, margin: float = 1.05, eps: float = 1e-6, tag: str = "", use_64: bool = False) -> torch.Tensor:
+    """Two-pass native CuTeDSL PS3-55 / PS3-64 (BF16-IO, FP16 internal)."""
     _ensure_quack()
+    circ = _PS3_64 if use_64 else _PS3_55
     B, M, N = X.shape
     tall = M > N
     n = N if tall else M
-    buf = _get_bufs(("ps3", tag, B, M, N, X.device.index), B, M, N, X.device, need_ozl=False)
+    buf = _get_bufs(("ps3_64" if use_64 else "ps3", tag, B, M, N, X.device.index), B, M, N, X.device, need_ozl=False)
     xn, X1, ox, rs, sd, w1 = buf["xn"], buf["X1"], buf["ox"], buf["rs"], buf["sd"], buf["w1"]
     ntile = min(1024, triton.next_power_of_2(n))
     if tall:
@@ -398,18 +401,18 @@ def polar_ps3(X: torch.Tensor, margin: float = 1.05, eps: float = 1e-6, tag: str
         _row_sq_sum_k[(M, B)](X, rs, M, N, BK=bk)
         _scale_cast_diag_wide_k[(M, B)](X, rs, xn, sd, M, N, eps, margin, BK=bk, NTILE=ntile)
         _gemm_symmetric(xn, xn.mT, out=w1[0])
-    for dst, src, add, a, b, c in _PS3_55[0][1]:
+    for dst, src, add, a, b, c in circ[0][1]:
         _gemm_symmetric_fused_out(w1[src], w1[src], w1[dst], C=w1[add], alpha=float(a), beta=float(b), diag=float(c))
-    B1 = w1[_PS3_55[0][1][-1][0]]
+    B1 = w1[circ[0][1][-1][0]]
     if tall:
         _gemm(xn, B1, out=X1, tuned=False)
         _gemm_symmetric(X1.mT, X1, out=w1[0])
     else:
         _gemm(B1, xn, out=X1, tuned=False)
         _gemm_symmetric(X1, X1.mT, out=w1[0])
-    for dst, src, add, a, b, c in _PS3_55[1][1]:
+    for dst, src, add, a, b, c in circ[1][1]:
         _gemm_symmetric_fused_out(w1[src], w1[src], w1[dst], C=w1[add], alpha=float(a), beta=float(b), diag=float(c))
-    B2 = w1[_PS3_55[1][1][-1][0]]
+    B2 = w1[circ[1][1][-1][0]]
     if tall:
         _gemm(X1, B2, out=ox, tuned=False)
     else:

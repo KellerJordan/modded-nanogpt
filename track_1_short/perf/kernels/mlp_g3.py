@@ -67,7 +67,7 @@ if _HAVE_GLUON:
         num_tiles = _gl.cdiv(M, BM) * num_pid_n
         HW: _gl.constexpr = BN // 2
         NBYTES: _gl.constexpr = BM * BK + BN * BK
-        AUX_AT: _gl.constexpr = 9
+        AUX_AT: _gl.constexpr = 9 if KT >= 12 else (STAGES if STAGES < KT - 1 else KT - 1)
         it = 0
         tc = 0
         for tile in range(pid, num_tiles, NUM_SMS):
@@ -937,7 +937,7 @@ if _HAVE_GLUON:
         N = b_f8.shape[0]
         BM, BNP, BK = 128, 128, 128
         nblk = N // BNP
-        qn = min(6, M // BM)  # CTAs per column block (6 with N=2816 on 132 SMs)
+        qn = max(1, min(132 // nblk, M // BM))  # CTAs per column block (6 for N=2816, 8 for N=2048 on 132 SMs)
         a4 = _g3_desc(_g3_perm4(a_f8), [BM // 16, 2, 8, BK], _gl.float8e5)
         b_d = _g3_desc(b_f8, [BNP, BK], _gl.float8e4nv)
         row4 = _g3_desc(_g3_perm4(out_row), [4, 2, 8, BNP], _gl.float8e5)
@@ -975,7 +975,7 @@ if _HAVE_GLUON:
         import os
         m,k=g_f8.shape;n=w2_f8.shape[0]
         args=(g_f8,w2_f8,aux_f8,dequant,post_scale,dpre_scale)
-        if (k,n)!=(768,2816) or m not in (16384,32768,40960,49152):
+        if (k,n) not in ((768,2816),(512,2048)) or m not in (16384,32768,40960,49152):
             return _g3_launch(False,*args,dpre_amax)
         if m not in _backping_checked:
             assert not torch.cuda.is_current_stream_capturing()
