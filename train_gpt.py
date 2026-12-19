@@ -419,7 +419,7 @@ def main():
             _tmp = GPT(
                 vocab_size=50257, num_layers=11, num_heads=4, head_dim=128, model_dim=512,
                 max_seq_len=128, ngram_dim=NGRAM_DIM, world_size=env.world_size, rank=env.rank,
-                device=torch.device("cpu"),
+                device=env.device,
             )
             _tmp.cast_matrix_weights_bf16()
             with torch.no_grad():
