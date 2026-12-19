@@ -323,7 +323,7 @@ class NgramTable:
             if not self.pending:
                 per_slot.zero_()
             from track_1_short.signscatter import signed
-            signed(sink_grad,slots,self.sign_pool,self.norm_map[self.current_inputs],per_slot,(1, 256, 3, 1, 2))
+            signed(sink_grad,slots,self.sign_pool,self.norm_map[self.current_inputs],per_slot,(1, 256, NGRAM_DIM // 256, 1, 2))
             self.pending.append(None)
             return
         self.pending.append((slots, sink_grad))

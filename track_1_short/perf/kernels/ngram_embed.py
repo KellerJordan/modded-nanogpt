@@ -126,36 +126,37 @@ def _(g, pool, inp):
 
 
 @triton.jit
-def _read(C,I,P,T,Y,N:tl.constexpr,R:tl.constexpr,B:tl.constexpr,S:tl.constexpr,E:tl.constexpr,
+def _read(C,I,P,T,Y,N:tl.constexpr,DIM:tl.constexpr,R:tl.constexpr,B:tl.constexpr,S:tl.constexpr,E:tl.constexpr,
           LONG:tl.constexpr,B0:tl.constexpr,B1:tl.constexpr,T0:tl.constexpr,T1:tl.constexpr,T2:tl.constexpr):
     row=tl.program_id(0)*R+tl.arange(0,R)
     a=tl.load(I+row);b=tl.load(I+N+row)
     if LONG:
         a=a.to(tl.int64);b=b.to(tl.int64)
     ra,rb=_sign_rows(T,row,row<N,8191,B0,B1,T0,T1,T2)
-    for j in tl.static_range(768//(S*B)):
+    for j in tl.static_range(DIM//(S*B)):
         col=(tl.program_id(1)+j*S)*B+tl.arange(0,B)
-        xa=tl.load(C+a[:,None]*768+col[None,:],eviction_policy='evict_first' if E==2 else '').to(tl.float32)
-        xb=tl.load(C+b[:,None]*768+col[None,:],eviction_policy='evict_first' if E==2 else '').to(tl.float32)
-        sa=tl.load(P+ra[:,None]*768+col[None,:],eviction_policy='evict_last' if E else '').to(tl.float32)
-        sb=tl.load(P+rb[:,None]*768+col[None,:],eviction_policy='evict_last' if E else '').to(tl.float32)
-        tl.store(Y+row[:,None]*768+col[None,:],xa*sa+xb*sb)
+        xa=tl.load(C+a[:,None]*DIM+col[None,:],eviction_policy='evict_first' if E==2 else '').to(tl.float32)
+        xb=tl.load(C+b[:,None]*DIM+col[None,:],eviction_policy='evict_first' if E==2 else '').to(tl.float32)
+        sa=tl.load(P+ra[:,None]*DIM+col[None,:],eviction_policy='evict_last' if E else '').to(tl.float32)
+        sb=tl.load(P+rb[:,None]*DIM+col[None,:],eviction_policy='evict_last' if E else '').to(tl.float32)
+        tl.store(Y+row[:,None]*DIM+col[None,:],xa*sa+xb*sb)
 
 def read(cache,slots,pool,inp,cfg):
-    r,b,s,e,w=cfg;n=inp.numel()
-    assert n%r==0 and pool.shape==(8192,768) and cache.size(1)==768
+    r,b,s,e,w=cfg;n=inp.numel();dim=cache.size(1)
+    assert n%r==0 and pool.shape==(8192,dim) and dim%(s*b)==0
     assert all(a.is_contiguous() for a in (cache,slots,pool,inp))
-    out=cache.new_empty((n,768))
-    _read[(n//r,s)](cache,slots,pool,inp,out,n,r,b,s,e,cache.numel()>=2**31,num_warps=w,num_stages=1,**_HASH_CONSTS)
+    out=cache.new_empty((n,dim))
+    _read[(n//r,s)](cache,slots,pool,inp,out,n,dim,r,b,s,e,cache.numel()>=2**31,num_warps=w,num_stages=1,**_HASH_CONSTS)
     return out
 
 @torch.library.custom_op("nanogpt::sign_read", mutates_args=())
 def sign_read(cache: torch.Tensor, slots: torch.Tensor, pool: torch.Tensor, inp: torch.Tensor) -> torch.Tensor:
-    return read(cache,slots,pool,inp,(8, 256, 3, 0, 8))
+    dim=cache.size(1)
+    return read(cache,slots,pool,inp,(8, 256, dim // 256, 0, 8))
 
 @sign_read.register_fake
 def _(cache,slots,pool,inp):
-    return cache.new_empty((inp.shape[0],768))
+    return cache.new_empty((inp.shape[0],cache.size(1)))
 
 class _NgramEmbed(torch.autograd.Function):
     """The whole gradient goes to `sink` and nothing to `cache`: no table-sized gradient is ever built."""

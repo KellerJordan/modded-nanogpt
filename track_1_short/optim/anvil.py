@@ -954,7 +954,30 @@ def anvil_bank_update(bank: AnvilBank):
         x = bank.spectral_x if bank.label in spec.BANKS else torch.empty_like(bank.grad)
         _ok.pre_fused(bank.grad, bank.velocity, x, bank.momentum, bank.fast_beta, bank.fast_weight)
         maps = THREE_MAPS if bank.label in THREE_MAP_BANKS else ANVIL_MAPS
-        v_chunk = _ok.polar(x, bank.split_baddbmm, maps, margin=bank.margin)
+        pmode = os.getenv("POLAR_MODE", "anvil3")
+        if pmode == "ozl":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536
+            v_chunk = polar_ozl_s65536(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ps3":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ps3_moe" and bank.label == "moe_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_mlp" and bank.label == "mlp_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536
+            v_chunk = polar_ozl_s65536(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_mlp_ps3_moe" and bank.label == "mlp_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536
+            v_chunk = polar_ozl_s65536(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_mlp_ps3_moe" and bank.label == "moe_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_moe" and bank.label == "moe_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536
+            v_chunk = polar_ozl_s65536(x, margin=bank.margin, tag=bank.label)
+        else:
+            v_chunk = _ok.polar(x, bank.split_baddbmm, maps, margin=bank.margin)
     else:
         # With MOE_ANVIL_OPT disabled, the expert bank runs anvil_cascade at its own margin.
         v_chunk = anvil_cascade(

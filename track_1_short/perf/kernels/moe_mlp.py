@@ -681,7 +681,7 @@ def _keep_for_backward(ctx, w_fc, up_col, down_row, w1_scales, w2_scales, x_scal
     ctx.post_scale, ctx.dpre_scale, ctx.dpre_amax = post_scale, dpre_scale, dpre_amax
     ctx.up_col, ctx.down_row = up_col, down_row
     E = w_fc.shape[0]
-    ctx.E, ctx.H = E, w_fc.shape[1]
+    ctx.E, ctx.H, ctx.D = E, w_fc.shape[1], w_fc.shape[2]
     ctx.slot_up, ctx.slot_down = 2 * layer * E, (2 * layer + 1) * E
 
 
@@ -741,7 +741,7 @@ class RoutedFP8MoE(torch.autograd.Function):
                                                  probs, topi.reshape(-1), dp, post_f, gate)
         dpost = scalar.to(ctx.post_dtype).reshape(ctx.post_shape) if ctx.needs_input_grad[2] else None
         dpre_f8 = _experts_backward(ctx, grad, y_pad, post_f8, post_t, x_t, scale, src, offs, tile_expert, bank_grad, g_f8, g_t)
-        dx = _routed_op(dpre_f8, ctx.up_col.transpose(1, 2).reshape(ctx.E * 768, ctx.H),
+        dx = _routed_op(dpre_f8, ctx.up_col.transpose(1, 2).reshape(ctx.E * ctx.D, ctx.H),
                         tile_expert, ctx.w1_scales, ctx.dpre_scale, src, dest, dlogits_bf, router_w)
         drouter = dlogits_bf.t() @ rows
         return (dx, drouter, dpost, None, None) + (None,) * 17
@@ -917,34 +917,19 @@ def transpose_copy_batched(src: torch.Tensor, dst: torch.Tensor):
 
 @triton.jit
 def _routed_dx_kernel(
-    A,
-    B,
-    EXPERT,
-    SCALE,
-    DS,
-    SRC,
-    DL,
-    R,
-    O,
-    M,
-    T,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    SMS: tl.constexpr,
-    FUSE: tl.constexpr,
-    ORDER: tl.constexpr,
-    FLAT: tl.constexpr,
+    A, B, EXPERT, SCALE, DS, SRC, DL, R, O, M, T,
+    DIM: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    SMS: tl.constexpr, FUSE: tl.constexpr, ORDER: tl.constexpr, FLAT: tl.constexpr,
 ):
-    count = M // BM * (768 // BN)
+    count = M // BM * (DIM // BN)
     ds = tl.load(DS)
     for tile in tl.range(tl.program_id(0), count, SMS, flatten=FLAT):
         if ORDER:
             i = tile % (M // BM) * BM
             j = tile // (M // BM) * BN
         else:
-            i = tile // (768 // BN) * BM
-            j = tile % (768 // BN) * BN
+            i = tile // (DIM // BN) * BM
+            j = tile % (DIM // BN) * BN
         e = tl.load(EXPERT + i // 128)
         factor = tl.load(SCALE + e) * ds
         token = tl.load(SRC + i + tl.arange(0, BM))
@@ -952,66 +937,47 @@ def _routed_dx_kernel(
         acc = tl.zeros((BM, BN), tl.float32)
         for k in range(1024 // BK):
             a = A.load([i, k * BK])
-            b = B.load([e * 768 + j, k * BK])
+            b = B.load([e * DIM + j, k * BK])
             acc = tl.dot(a, tl.trans(b), acc)
         z = (acc * factor).to(tl.bfloat16).to(tl.float32)
         if FUSE:
             for expert in tl.static_range(8):
                 w = tl.load(DL + token * 8 + expert, token < T, 0.0).to(tl.float32)
-                v = tl.load(R + expert * 768 + col).to(tl.float32)
+                v = tl.load(R + expert * DIM + col).to(tl.float32)
                 z += w[:, None] * v[None, :]
-        tl.store(O + token[:, None] * 768 + col[None, :], z, token[:, None] < T)
+        tl.store(O + token[:, None] * DIM + col[None, :], z, token[:, None] < T)
 
 
 @triton.jit
-def _add_router(OUT, DL, R, BM: tl.constexpr, BN: tl.constexpr):
+def _add_router(OUT, DL, R, DIM: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
     row = tl.program_id(0) * BM + tl.arange(0, BM)
     col = tl.program_id(1) * BN + tl.arange(0, BN)
-    off = row[:, None] * 768 + col[None, :]
+    off = row[:, None] * DIM + col[None, :]
     z = tl.load(OUT + off).to(tl.float32)
     for e in tl.static_range(8):
         w = tl.load(DL + row * 8 + e).to(tl.float32)
-        v = tl.load(R + e * 768 + col).to(tl.float32)
+        v = tl.load(R + e * DIM + col).to(tl.float32)
         z += w[:, None] * v[None, :]
     tl.store(OUT + off, z)
 
 
 def routed_dx(a, b, tile, scale, ds, src, dl, r, cfg):
     bm, bn, bk, sms, fuse, order, flat, w, stages = cfg
-    m = a.size(0)
-    n = dl.size(0)
-    assert m % 128 == n % 32 == 0 and a.shape == (m, 1024) and b.shape == (6144, 1024)
-    assert r.shape == (8, 768) and dl.shape == (n, 8) and src.numel() == m
+    m = a.size(0); n = dl.size(0); dim = r.size(1)
+    assert m % 128 == n % 32 == 0 and a.shape == (m, 1024) and b.shape == (8 * dim, 1024)
+    assert r.shape == (8, dim) and dl.shape == (n, 8) and src.numel() == m and dim % bn == 0
     assert all(t.is_contiguous() for t in (a, b, tile, scale, src, dl, r))
-    out = torch.empty((n, 768), device=a.device, dtype=torch.bfloat16)
+    out = torch.empty((n, dim), device=a.device, dtype=torch.bfloat16)
     ad = TensorDescriptor.from_tensor(a, [bm, bk])
     bd = TensorDescriptor.from_tensor(b, [bn, bk])
-    size = m // bm * (768 // bn)
+    size = m // bm * (dim // bn)
     stride = sms or size
     _routed_dx_kernel[(min(size, stride),)](
-        ad,
-        bd,
-        tile,
-        scale,
-        ds,
-        src,
-        dl,
-        r,
-        out,
-        m,
-        n,
-        bm,
-        bn,
-        bk,
-        stride,
-        fuse,
-        order,
-        flat,
-        num_warps=w,
-        num_stages=stages,
+        ad, bd, tile, scale, ds, src, dl, r, out, m, n, dim, bm, bn, bk, stride, fuse, order, flat,
+        num_warps=w, num_stages=stages,
     )
     if not fuse:
-        _add_router[(n // 32, 6)](out, dl, r, 32, 128, num_warps=1)
+        _add_router[(n // 32, dim // 128)](out, dl, r, dim, 32, 128, num_warps=1)
     return out
 
 
@@ -1029,13 +995,14 @@ _route_verified = {}
 def _routed_op(
     a: Tensor, b: Tensor, tile: Tensor, scale: Tensor, ds: Tensor, src: Tensor, dest: Tensor, dl: Tensor, r: Tensor
 ) -> Tensor:
+    dim = r.size(1)
     def original():
-        padded = _grouped_mm_impl(a, b, tile, scale, ds, 768)
+        padded = _grouped_mm_impl(a, b, tile, scale, ds, dim)
         return _dx_combine_impl(padded, dest, dl.float().contiguous(), r)
 
     n = dl.size(0)
     assert n in _route_cfg and dl.dtype == torch.bfloat16 and dl.is_contiguous()
-    key = (n, a.size(0), a.device.index)
+    key = (n, dim, a.size(0), a.device.index)
     out = dot_dx(a, b, tile, scale, ds, src, dl, r, _dot_cfg)
     if key not in _route_verified:
         assert not torch.cuda.is_current_stream_capturing()
@@ -1053,7 +1020,7 @@ def _routed_op(
 
 @_routed_op.register_fake
 def _(a, b, tile, scale, ds, src, dest, dl, r):
-    return r.new_empty((dl.shape[0], 768))
+    return r.new_empty((dl.shape[0], r.size(1)))
 
 
 @triton.jit
@@ -1091,6 +1058,7 @@ def _gather(
     S: tl.constexpr,
     ORDER: tl.constexpr,
     FUSE: tl.constexpr,
+    DIM: tl.constexpr = 768,
 ):
     pid = tl.program_id(0)
     if ORDER & 1:
@@ -1104,10 +1072,10 @@ def _gather(
     gate = tl.load(GATE + t, valid, 0.0)
     inv = 1.0 / tl.load(SCALE)
     ds = tl.full((B,), 0.0, tl.float32)
-    for j in tl.static_range(768 // (S * D)):
-        col = part * (768 // S) + j * D + tl.arange(0, D)
-        ix = row[:, None] * 768 + col[None, :]
-        g = tl.load(G + t[:, None] * 768 + col[None, :], valid[:, None], 0.0).to(tl.float32)
+    for j in tl.static_range(DIM // (S * D)):
+        col = part * (DIM // S) + j * D + tl.arange(0, D)
+        ix = row[:, None] * DIM + col[None, :]
+        g = tl.load(G + t[:, None] * DIM + col[None, :], valid[:, None], 0.0).to(tl.float32)
         y = tl.load(Y + ix, valid[:, None], 0.0).to(tl.float32)
         ds += tl.sum(g * y, 1)
         q = tl.maximum(-57344.0, tl.minimum(57344.0, g * gate[:, None] * inv)).to(tl.float8e5)
@@ -1148,29 +1116,12 @@ def compute(args, c):
     part = p.new_empty((split, size))
     dl = p.new_empty(p.shape, dtype=torch.bfloat16)
     grad = p.new_empty(n)
+    dim = g.size(1)
+    if dim % (split * d) != 0:
+        split = dim // d
     _gather[(size // b * split,)](
-        g,
-        y,
-        src,
-        gate,
-        s,
-        row,
-        col,
-        part,
-        p,
-        i,
-        dp,
-        post,
-        dl,
-        grad,
-        n,
-        size,
-        b,
-        d,
-        split,
-        order,
-        not finish,
-        num_warps=w,
+        g, y, src, gate, s, row, col, part, p, i, dp, post, dl, grad,
+        n, size, b, d, split, order, not finish, DIM=dim, num_warps=w,
     )
     if finish:
         _reduce[(n // finish,)](part, dest, p, i, dp, post, dl, grad, size, split, finish, num_warps=4)
@@ -1221,7 +1172,7 @@ def _gate_vjp(
 def _(g, y, src, gate, s, dest, p, i, dp, post, top):
     return (
         y.new_empty(y.shape, dtype=E5M2),
-        y.new_empty((768, y.size(0)), dtype=E5M2),
+        y.new_empty((g.size(1), y.size(0)), dtype=E5M2),
         p.new_empty(p.shape, dtype=torch.bfloat16),
         p.new_empty(()),
     )
@@ -1231,16 +1182,16 @@ from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
-def _scores(X, W, S, L, Q, B: tl.constexpr, K: tl.constexpr, EARLY: tl.constexpr):
+def _scores(X, W, S, L, Q, DIM: tl.constexpr, B: tl.constexpr, K: tl.constexpr, EARLY: tl.constexpr):
     i = tl.program_id(0) * B + tl.arange(0, B)
     j = tl.arange(0, 16)
     inv = 1.0 / tl.load(S)
     acc = tl.full((B, 16), 0.0, tl.float32)
-    for k in range(768 // K):
+    for k in range(DIM // K):
         d = tl.arange(0, K) + k * K
-        off = i[:, None] * 768 + d[None, :]
+        off = i[:, None] * DIM + d[None, :]
         x = tl.load(X + off)
-        w = tl.load(W + (j[:, None] % 8) * 768 + d[None, :])
+        w = tl.load(W + (j[:, None] % 8) * DIM + d[None, :])
         if EARLY:
             tl.store(Q + off, tl.maximum(-448.0, tl.minimum(448.0, x.to(tl.float32) * inv)).to(tl.float8e4nv))
         acc = tl.dot(x, tl.trans(w), acc)
@@ -1250,12 +1201,12 @@ def _scores(X, W, S, L, Q, B: tl.constexpr, K: tl.constexpr, EARLY: tl.constexpr
 
 
 @triton.jit
-def _order(Q, SRC, Y, Z, N: tl.constexpr, M: tl.constexpr, B: tl.constexpr, D: tl.constexpr, SW: tl.constexpr):
+def _order(Q, SRC, Y, Z, DIM: tl.constexpr, N: tl.constexpr, M: tl.constexpr, B: tl.constexpr, D: tl.constexpr, SW: tl.constexpr):
     r = tl.program_id(SW) * B + tl.arange(0, B)
     j = tl.program_id(1 - SW) * D + tl.arange(0, D)
     s = tl.load(SRC + r)
-    x = tl.load(Q + s[:, None] * 768 + j[None, :], s[:, None] < N, 0)
-    tl.store(Y + r[:, None] * 768 + j[None, :], x)
+    x = tl.load(Q + s[:, None] * DIM + j[None, :], s[:, None] < N, 0)
+    tl.store(Y + r[:, None] * DIM + j[None, :], x)
     tl.store(Z + j[:, None] * M + r[None, :], tl.trans(x))
 
 
@@ -1284,7 +1235,7 @@ def _front_fused(m, x, w, scale):
     scores = x.new_empty(n, 8)
     p = scale.new_empty(n, 8)
     g = scale.new_empty(n)
-    _scores[(n // 64,)](x, w, scale, scores, q, 64, 64, 0, num_warps=4, num_stages=4)
+    _scores[(n // 64,)](x, w, scale, scores, q, x.size(1), 64, 64, 0, num_warps=4, num_stages=4)
     idx, bc, dest, src, offs, counts, tile = [
         torch.empty(a, device="cuda", dtype=torch.int32) for a in [n, nb * 8, n, size, 8, 8, size // 128]
     ]
@@ -1307,10 +1258,11 @@ def _front_fused(m, x, w, scale):
         TILE=128,
         num_warps=4,
     )
-    y = q.new_empty(size, 768)
-    z = q.new_empty(768, size)
-    _order[(6, size // 64)](
-        q.view(torch.uint8), src, y.view(torch.uint8), z.view(torch.uint8), n, size, 64, 128, 1, num_warps=4
+    dim = x.size(1)
+    y = q.new_empty(size, dim)
+    z = q.new_empty(dim, size)
+    _order[(dim // 128, size // 64)](
+        q.view(torch.uint8), src, y.view(torch.uint8), z.view(torch.uint8), dim, n, size, 64, 128, 1, num_warps=4
     )
     return scores, p, g, dest, src, offs, tile, counts, y, z, idx.long()
 
@@ -1325,7 +1277,8 @@ def _routefront(
     import os, sys
 
     n = x.size(0)
-    assert x.shape == (n, 768) and w.shape == (8, 768) and x.is_contiguous() and w.is_contiguous()
+    dim = x.size(1)
+    assert x.shape == (n, dim) and w.shape == (8, dim) and dim % 128 == 0 and x.is_contiguous() and w.is_contiguous()
     assert x.dtype == w.dtype == torch.bfloat16 and s.dtype == torch.float32
     scores, p, g, dest, src, offs, tile, counts, y, z, idx = _front_fused(sys.modules[__name__], x, w, s)
     key = (n, layer)
@@ -1363,8 +1316,8 @@ def _(x, w, s, layer):
         i(8),
         i(size // 128),
         i(8),
-        x.new_empty((size, 768), dtype=E4M3),
-        x.new_empty((768, size), dtype=E4M3),
+        x.new_empty((size, x.size(1)), dtype=E4M3),
+        x.new_empty((x.size(1), size), dtype=E4M3),
     )
 
 
@@ -1373,34 +1326,19 @@ _dot_cfg = (128, 128, 128, 264, 2, 0, 0, 8, 3)
 
 @triton.jit
 def _dot_dx_kernel(
-    A,
-    B,
-    EXPERT,
-    SCALE,
-    DS,
-    SRC,
-    DL,
-    R,
-    O,
-    M,
-    T,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    BK: tl.constexpr,
-    SMS: tl.constexpr,
-    FUSE: tl.constexpr,
-    ORDER: tl.constexpr,
-    FLAT: tl.constexpr,
+    A, B, EXPERT, SCALE, DS, SRC, DL, R, O, M, T,
+    DIM: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    SMS: tl.constexpr, FUSE: tl.constexpr, ORDER: tl.constexpr, FLAT: tl.constexpr,
 ):
-    count = M // BM * (768 // BN)
+    count = M // BM * (DIM // BN)
     ds = tl.load(DS)
     for tile in tl.range(tl.program_id(0), count, SMS, flatten=FLAT):
         if ORDER:
             i = tile % (M // BM) * BM
             j = tile // (M // BM) * BN
         else:
-            i = tile // (768 // BN) * BM
-            j = tile % (768 // BN) * BN
+            i = tile // (DIM // BN) * BM
+            j = tile % (DIM // BN) * BN
         e = tl.load(EXPERT + i // 128)
         factor = tl.load(SCALE + e) * ds
         token = tl.load(SRC + i + tl.arange(0, BM))
@@ -1408,67 +1346,48 @@ def _dot_dx_kernel(
         acc = tl.zeros((BM, BN), tl.float32)
         for k in range(1024 // BK):
             a = A.load([i, k * BK])
-            b = B.load([e * 768 + j, k * BK])
+            b = B.load([e * DIM + j, k * BK])
             acc = tl.dot(a, tl.trans(b), acc)
         z = (acc * factor).to(tl.bfloat16).to(tl.float32)
         if FUSE:
             e = tl.arange(0, 16)
             left = tl.load(DL + token[:, None] * 8 + e[None, :], (token[:, None] < T) & (e[None, :] < 8), 0.0)
-            right = tl.load(R + (e[:, None] % 8) * 768 + col[None, :])
+            right = tl.load(R + (e[:, None] % 8) * DIM + col[None, :])
             if FUSE == 1:
                 z = tl.dot(left, right, z)
             else:
                 z += tl.dot(left, right)
-        tl.store(O + token[:, None] * 768 + col[None, :], z, token[:, None] < T)
+        tl.store(O + token[:, None] * DIM + col[None, :], z, token[:, None] < T)
 
 
 @triton.jit
-def _dot_add_router(OUT, DL, R, BM: tl.constexpr, BN: tl.constexpr):
+def _dot_add_router(OUT, DL, R, DIM: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr):
     row = tl.program_id(0) * BM + tl.arange(0, BM)
     col = tl.program_id(1) * BN + tl.arange(0, BN)
-    off = row[:, None] * 768 + col[None, :]
+    off = row[:, None] * DIM + col[None, :]
     z = tl.load(OUT + off).to(tl.float32)
     for e in tl.static_range(8):
         w = tl.load(DL + row * 8 + e).to(tl.float32)
-        v = tl.load(R + e * 768 + col).to(tl.float32)
+        v = tl.load(R + e * DIM + col).to(tl.float32)
         z += w[:, None] * v[None, :]
     tl.store(OUT + off, z)
 
 
 def dot_dx(a, b, tile, scale, ds, src, dl, r, cfg):
     bm, bn, bk, sms, fuse, order, flat, w, stages = cfg
-    m = a.size(0)
-    n = dl.size(0)
-    assert m % 128 == n % 32 == 0 and a.shape == (m, 1024) and b.shape == (6144, 1024)
-    assert r.shape == (8, 768) and dl.shape == (n, 8) and src.numel() == m
+    m = a.size(0); n = dl.size(0); dim = r.size(1)
+    assert m % 128 == n % 32 == 0 and a.shape == (m, 1024) and b.shape == (8 * dim, 1024)
+    assert r.shape == (8, dim) and dl.shape == (n, 8) and src.numel() == m and dim % bn == 0
     assert all(t.is_contiguous() for t in (a, b, tile, scale, src, dl, r))
-    out = torch.empty((n, 768), device=a.device, dtype=torch.bfloat16)
+    out = torch.empty((n, dim), device=a.device, dtype=torch.bfloat16)
     ad = TensorDescriptor.from_tensor(a, [bm, bk])
     bd = TensorDescriptor.from_tensor(b, [bn, bk])
-    size = m // bm * (768 // bn)
+    size = m // bm * (dim // bn)
     stride = sms or size
     _dot_dx_kernel[(min(size, stride),)](
-        ad,
-        bd,
-        tile,
-        scale,
-        ds,
-        src,
-        dl,
-        r,
-        out,
-        m,
-        n,
-        bm,
-        bn,
-        bk,
-        stride,
-        fuse,
-        order,
-        flat,
-        num_warps=w,
-        num_stages=stages,
+        ad, bd, tile, scale, ds, src, dl, r, out, m, n, dim, bm, bn, bk, stride, fuse, order, flat,
+        num_warps=w, num_stages=stages,
     )
     if not fuse:
-        _dot_add_router[(n // 32, 6)](out, dl, r, 32, 128, num_warps=1)
+        _dot_add_router[(n // 32, dim // 128)](out, dl, r, dim, 32, 128, num_warps=1)
     return out

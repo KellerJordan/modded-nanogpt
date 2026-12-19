@@ -22,6 +22,7 @@ address census see them like any other.
 
 Provenance: ours (not in record #360 or #92).
 """
+import os
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -39,7 +40,7 @@ MOE_HIDDEN = 1024
 MOE_AUX = 0.01
 MOE_TOPK = 1   # experts per token: top-1, the only routing the kernels are used with
 # Frobenius margin of moe_bank's cascade (the dense banks run FROBENIUS_MARGIN = 1.05; see the header).
-MOE_ANVIL_MARGIN = 1.1
+MOE_ANVIL_MARGIN = float(os.environ.get("MOE_MARGIN_OVERRIDE", "1.1"))
 MOE_INDEX = {layer: k for k, layer in enumerate(MOE_LAYERS)}
 assert MOE_HIDDEN % 256 == 0, "the FP8 MoE kernels tile MOE_HIDDEN by 256"
 assert len(MOE_LAYERS) * 2 * MOE_EXPERTS % 8 == 0, "moe_bank's matrices must shard evenly over the 8 GPUs"
