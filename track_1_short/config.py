@@ -68,7 +68,9 @@ TAPER_DURATION = 0.025
 # Record #360 grew its run by 52 steps without re-deriving the fractions: the extra steps all go to
 # the batch-24 stage (index 2), which keeps every later boundary's Adam-step (odd/even) parity.
 # Trimmed by 4 steps (52 -> 48, 1049 total, preserving mod-4 parity) with centered mask-aware SSMax.
-SCHEDULE_GROWTH_STEPS = 48
+# Trimmed by 16 more (48 -> 32, 1507 total on the 1455-step schedule, same mod-4 parity): PR #433 finished at a mean
+# val loss of 3.2761, and 1507 steps finish at 3.2788 (n=32).
+SCHEDULE_GROWTH_STEPS = 32
 SCHEDULE_GROWTH_STAGE = 2
 # The CPLM <copy> gate (perf/kernels/cplm.py) is the vocabulary's first padding row, so lm_head needs no new row;
 # the sampled softmax always keeps it in its candidate set (sampled_softmax.py).
@@ -85,7 +87,8 @@ LR_COOLDOWN_FRAC = 0.80
 # embed unties from lm_head at the start of this stage, the extension stage (record #360).
 SPLIT_EMBED_STAGE = 4
 # The final validation extends the long attention window to this many blocks (record #360).
-WS_POST_YARN_EXT = 20
+# 28 blocks measured about 0.4 millinats lower than 20 on the same trained weights (24: -0.2, 16: +0.6).
+WS_POST_YARN_EXT = 28
 
 # window_sizes are in units of BLOCK_SIZE tokens.
 TRAINING_STAGES = [
