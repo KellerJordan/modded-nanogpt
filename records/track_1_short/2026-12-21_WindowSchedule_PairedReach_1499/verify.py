@@ -14,11 +14,11 @@ rows = list(csv.DictReader((rec / "runs.csv").open()))
 cand = [r for r in rows if r["arm"] == "candidate"]
 base = [r for r in rows if r["arm"] == "pr433_samenode"]
 assert len(cand) == 32 and [int(r["seed"]) for r in cand] == list(range(500, 532))
-assert len(base) == 4 and [int(r["seed"]) for r in base] == [500, 501, 502, 503]
-for r, sub in [(r, "candidate_n32") for r in cand] + [(r, "pr433_samenode") for r in base]:
+assert len(base) == 6 and [int(r["seed"]) for r in base] == list(range(500, 506))
+for r, sub in [(r, "candidate") for r in cand] + [(r, "pr433_samenode") for r in base]:
     raw = json.loads((rec / "raw_logs" / sub / f"{r['label']}.json").read_text())
     assert int(r["ms"]) == int(raw["ms"]) and abs(float(r["nll"]) - float(raw["nll"])) < 1e-12
-    assert int(r["steps"]) == int(raw["steps"]) == (1507 if sub == "candidate_n32" else 1523)
+    assert int(r["steps"]) == int(raw["steps"]) == (1499 if sub == "candidate" else 1523)
 
 # 3. Statistics
 def t_upper_tail(t, df, n=200000, hi=80.0):
