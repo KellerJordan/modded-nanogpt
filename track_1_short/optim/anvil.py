@@ -1,27 +1,45 @@
 """ANVIL (for projection matrices) + Adam (for everything else), with explicit comms scheduling."""
 from collections.abc import Callable
 from dataclasses import dataclass
+import os
+from track_1_short import fast_spec as spec
 from typing import Protocol
 
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
+from track_1_short.config import MLP_TANGENT_GAIN
+from track_1_short.exact_levers import B3_OPT, MOE_ANVIL_OPT
+from track_1_short.model.moe import MOE_ANVIL_MARGIN
 from track_1_short.perf.bank_scalars import BankScalarStaging
+from track_1_short.perf.kernels import anvil_opt as _ok
 from track_1_short.perf.kernels.polar_express import XTX, XXT, ba_plus_cAA
-from track_1_short.perf.kernels.transpose import transpose_add, transpose_copy
+from track_1_short.perf.kernels.transpose import tied_grad_fold, transpose_add, transpose_copy
 from track_1_short.perf.replicated_adam import ReplicatedAdam
 
-# The row-sparse updates run at value_embeds' place in scatter_order and work_order (value_embeds is one
-# of them; step() never sees its gradient).
+# The row-sparse updates run at value_embeds' place in work_order (value_embeds is one of them; step()
+# never sees its gradient); their gradient exchanges are launched in the middle of the scatter phase.
 SPARSE_UPDATE_LABEL = "value_embeds"
+
+# The big dense reduce-scatters: mlp_bank, lm_head and the expert bank moe_bank.
+# They are queued on the n-gram table's communicator (`late_group`) behind its gradient exchange, in
+# work_order's order, i.e. the order of their updates (lm_head, moe_bank, mlp_bank): the n-gram exchange
+# is the long chain of the step, and these reduce-scatters are the dense work that can follow it without
+# delaying it. In scatter order the experts' update would wait for the end of the chain, exposed together
+# with the fp8 publication and mlp_bank's update; in update order only mlp_bank's update follows the last
+# reduce-scatter.
+RS_LATE_LABELS = ("mlp_bank", "lm_head", "moe_bank")
 
 
 class SparseUpdate(Protocol):
     """Row-sparse updates outside the dense reduce/gather path (the n-gram table, value_embeds), slotted
     into step()'s comms schedule so their exchanges overlap the dense ones."""
-    def launch(self) -> None:
-        """At SPARSE_UPDATE_LABEL's place in scatter_order: start the gradient exchange."""
+    def launch_ngram(self) -> None:
+        """In the scatter phase, once the dense collectives that do not wait for the sparse payloads are
+        launched: build the n-gram table's gradient payload and start its exchange."""
+    def launch_value_embeds(self) -> None:
+        """After the late reduce-scatters are queued: the same for value_embeds."""
     def update(self) -> None:
         """At SPARSE_UPDATE_LABEL's place in work_order: wait for the exchange, update, and start serving
         the next cycle's rows (queued on the NCCL stream ahead of the gathers launched after it)."""
@@ -31,21 +49,30 @@ class SparseUpdate(Protocol):
 # -----------------------------------------------------------------------------
 # ANVIL: twin-rail momentum + whitening cascade (record #360)
 
-# Six quintic spectral maps applied to the velocity Gram, re-derived for this run rather than
-# taken from the Polar Express reference (https://arxiv.org/pdf/2505.16932).
+# Four quintic spectral maps applied to the velocity Gram, designed with the Polar Express method
+# (https://arxiv.org/pdf/2505.16932; record #38: per-step Remez on [max(l, 0.02407 u), u], re-centring, safety 2e-2,
+# l0 = 1e-3) for this trainer's normalization (trace of the Gram, margin 1.05). Record #360 used six maps. bf16
+# simulation: normalized sigma >= 3e-3 land in [0.77, 1.23] with median 1.00, and the cascade stays bounded up to
+# sigma = 1.022 (the six maps diverge from 0.953), which also lets the expert bank run at a lower margin (model/moe.py).
 ANVIL_MAPS = [
-    (3.923798038567, -6.095026865488, 3.905234618423),
-    (3.278126713798, -3.328923386476, 0.989127286973),
-    (3.505298394150, -5.137358782410, 1.968325560615),
-    (2.815058591845, -3.685181239622, 1.417196497642),
-    (2.245503932403, -2.443826979899, 0.963091710461),
-    (2.256537145403, -2.166840097229, 0.929501253245),
+    (8.057967458384, -22.052383339291, 15.540875280932),
+    (3.929245019706, -2.754491513849, 0.497237282013),
+    (3.477283617853, -2.503541192905, 0.479259394356),
+    (2.507712624527, -1.782373685650, 0.401358534767),
 ]
+
+# Three minimax odd quintics fitted on [.008, .99], padding the propagated
+# interval by 2.5% between fits to accommodate BF16 rounding.
+THREE_MAPS = [(8.253547766863505, -24.659062462394353, 18.601283581841454), (3.6730664984054964, -2.6218800648005276, 0.4869794413815859), (2.842637251896124, -2.046662727214322, 0.43094209122678434)]
+THREE_MAP_BANKS = frozenset(filter(None, os.getenv("THREE_MAP_BANKS", "").split(",")))
+assert THREE_MAP_BANKS <= {"mlp_bank", "vo_bank", "qk_bank", "moe_bank"}
+assert "moe_bank" not in THREE_MAP_BANKS or MOE_ANVIL_OPT
 
 # Twin-rail velocity. Rail 0 is fast (beta scheduled by get_rail_beta until RAIL_ENGAGE_STEP, then
 # RAIL_FAST_BETA); rail 1 is slow (RAIL_SLOW_BETA) and accumulates from step 0. Until the engage
 # step the update reads the fast rail only; after it, RAIL_FAST_WEIGHT * fast + (1 - w) * slow.
 RAIL_FAST_BETA, RAIL_SLOW_BETA, RAIL_FAST_WEIGHT, RAIL_ENGAGE_STEP = 0.85, 0.98, 0.4385, 514
+assert RAIL_SLOW_BETA == 0.98, "anvil_opt._pre_kernel bakes the slow rail's lerp weight (1 - 0.98) as an fp32 literal"
 
 # The cascade's input is divided by FROBENIUS_MARGIN * ||X||_F + FROBENIUS_EPS, which puts every
 # singular value safely below 1 where the maps converge (the margin and eps of record #360).
@@ -57,13 +84,17 @@ SPLIT_BADDBMM_MIN_ROWS = 1024
 
 @torch.compile(dynamic=False, fullgraph=True) # Must use dynamic=False or else it's much slower
 def anvil_cascade(grad_chunk: torch.Tensor, velocity: torch.Tensor, momentum_t: torch.Tensor,
-                  split_baddbmm: bool, fast_beta_t: torch.Tensor, fast_weight_t: torch.Tensor):
+                  split_baddbmm: bool, fast_beta_t: torch.Tensor, fast_weight_t: torch.Tensor,
+                  margin: float = FROBENIUS_MARGIN):
     """Twin-rail Nesterov momentum, then the ANVIL cascade that drives every singular value to ~1.
 
     velocity is one fp32 [2, *chunk] tensor: rail 0 fast, rail 1 slow. Their blend gets a Nesterov
     lookahead (momentum_t), is cast to bf16, normalized by its Frobenius norm, and whitened by
     ANVIL_MAPS. momentum_t, fast_beta_t and fast_weight_t are 0-D device tensors (AnvilBank), so
     per-step changes never recompile and a captured graph reads their current values.
+
+    margin replaces FROBENIUS_MARGIN in the normalization: the expert bank (moe_bank) runs at its own margin
+    (via anvil_opt when MOE_ANVIL_OPT is set, or this fallback cascade otherwise; see anvil_bank_update).
     """
     grad_chunk = grad_chunk.float()
     momentum = momentum_t.to(grad_chunk.dtype)
@@ -83,7 +114,7 @@ def anvil_cascade(grad_chunk: torch.Tensor, velocity: torch.Tensor, momentum_t: 
         A = torch.empty((*X.shape[:-2], X.size(-1), X.size(-1)), device=X.device, dtype=X.dtype)
         XTX(X, out=A)  # A = X.T @ X
         tr = A.diagonal(dim1=-2, dim2=-1).float().sum(-1)[..., None, None]
-        d = tr.sqrt() * FROBENIUS_MARGIN + FROBENIUS_EPS
+        d = tr.sqrt() * margin + FROBENIUS_EPS
         X = (X.float() / d).bfloat16()
         A = (A.float() / d.square()).bfloat16()
         B = torch.empty_like(A)
@@ -116,7 +147,7 @@ def anvil_cascade(grad_chunk: torch.Tensor, velocity: torch.Tensor, momentum_t: 
         A = torch.empty((*X.shape[:-1], X.size(-2)), device=X.device, dtype=X.dtype)
         XXT(X, out=A)  # A = X @ X.mT
         tr = A.diagonal(dim1=-2, dim2=-1).float().sum(-1)[..., None, None]
-        d = tr.sqrt() * FROBENIUS_MARGIN + FROBENIUS_EPS
+        d = tr.sqrt() * margin + FROBENIUS_EPS
         X = (X.float() / d).bfloat16()
         A = (A.float() / d.square()).bfloat16()
         B = torch.empty_like(A)
@@ -178,6 +209,10 @@ class AnvilBank:
     """
     label: str
     grad: Tensor          # [chunk, rows, cols] bf16: this rank's reduce-scattered gradient
+    spectral_base: Tensor | None
+    spectral_x: Tensor | None
+    spectral_large: Tensor
+    spectral_small: Tensor
     velocity: Tensor      # [2, chunk, rows, cols] fp32: fast and slow rail
     lane_energy: Tensor   # the equalizer's per-lane EMA
     mantissa: Tensor      # uint16: low half of the fp32 master weights
@@ -190,6 +225,7 @@ class AnvilBank:
     beta2: float          # the equalizer's EMA decay
     split_baddbmm: bool
     red_dim: int
+    margin: float         # the cascade's Frobenius margin (1.1 for moe_bank, FROBENIUS_MARGIN elsewhere)
 
     def mutated(self) -> dict[str, Tensor]:
         """What the update writes."""
@@ -240,10 +276,16 @@ class AnvilAndAdam:
     # @tuttyfrutyee, @vdlad, @ryanyang0, @vagrawal, @varunneal, @chrisjmccormick
     """
     def __init__(self, named_params, param_table: dict, scatter_order: list, work_order: list,
-                 adam_defaults: dict, anvil_defaults: dict, bank_update: Callable[[AnvilBank], None]):
-        """bank_update(bank) runs one bank's ANVIL update: anvil_bank_update, or its captured graph."""
+                 adam_defaults: dict, anvil_defaults: dict, bank_update: Callable[[AnvilBank], None],
+                 moe_publish: Callable[[], list[tuple[str, "torch.futures.Future"]]],
+                 late_group: dist.ProcessGroup | None = None):
+        """bank_update(bank) runs one bank's ANVIL update: anvil_bank_update, or its captured graph.
+        moe_publish() runs right after moe_bank's update and returns the gathers [(label, future)] that replace the
+        bank's own bf16 gather: the owners' fp8 rows and scales (Fp8RefreshGraphs.publish_moe).
+        late_group: the communicator the RS_LATE_LABELS reduce-scatters run on (None: the default one)."""
         self.world_size = dist.get_world_size()
         self.rank = dist.get_rank()
+        self.late_group = late_group
 
         # Store defaults for each optimizer type
         self.adam_defaults = adam_defaults
@@ -251,6 +293,8 @@ class AnvilAndAdam:
         self.param_table = param_table
         self.scatter_order = scatter_order
         self.work_order = work_order
+        # In the order of their updates (see RS_LATE_LABELS).
+        self.late_labels = [label for label in work_order if label in RS_LATE_LABELS]
 
         # Collect params by label and build config
         self.param_cfgs: dict[nn.Parameter, ParamConfig] = {}
@@ -278,16 +322,22 @@ class AnvilAndAdam:
         # Adam's per-parameter scalars: 0-D CPU tensors to avoid recompilation
         self._step_size_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
         self._eff_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        self._embed_beta2 = torch.empty_like(self._step_size_t)
+        self._embed_mix = torch.empty_like(self._step_size_t)
         # ANVIL's twin-rail scalars for this step (set_rails)
         self.fast_beta, self.fast_weight = 0.0, 1.0
+        self.monitor=spec.Monitor()
         self._init_banks()
         self.bank_update = bank_update
+        self.moe_publish = moe_publish
 
         # Track async operations
         self._reduce_futures: dict[nn.Parameter, tuple] = {}
 
         # Embed/lm_head tying state
         self.split_embed = False
+        # (emb_acc, emb_g, lm_acc, lm_g) from StepGraphs.backward for tied_grad_fold
+        self.pending_tied_fold = None
         self._lm_head_param = self._param_by_label.get("lm_head")
         self._embed_param = self._param_by_label.get("embed")
 
@@ -328,17 +378,19 @@ class AnvilAndAdam:
             shape_mult = max(1.0, chunk_shape[-2] / chunk_shape[-1]) ** 0.5 if len(chunk_shape) >= 2 else 1.0
             lr_mul = shape_mult * lr_mul
 
-            # Per-matrix LR multipliers for MLP c_proj (2x LR on odd indices). Matrices the model
-            # marks as frozen (`param.frozen_matrices`, e.g. a removed layer's MLP) get LR 0, which
-            # also zeroes their decay term: they do not move at all.
+            # Per-matrix LR multipliers for MLP c_proj (2x LR): the odd indices of mlp_bank, or the matrices a bank
+            # names in `param.c_proj_matrices` (moe_bank's layout is [layer][c_fc, c_proj][expert]). Matrices the
+            # model marks as frozen (`param.frozen_matrices`: mlp_bank's padding slots) get LR 0, which also zeroes
+            # their decay term: they do not move at all.
             per_matrix_lr_mul = None
-            if label == "mlp_bank":
+            if label in ("mlp_bank", "moe_bank"):
                 start_idx = self.rank * chunk_size
                 frozen = getattr(param, "frozen_matrices", frozenset())
+                c_proj = getattr(param, "c_proj_matrices", None)
                 per_matrix_lr_mul = []
                 for i in range(chunk_size):
                     global_idx = start_idx + i
-                    is_c_proj = (global_idx % 2 == 1)
+                    is_c_proj = (global_idx in c_proj) if c_proj is not None else (global_idx % 2 == 1)
                     per_matrix_lr_mul.append(0.0 if global_idx in frozen else 2.0 if is_c_proj else 1.0)
 
             p_cfg = ParamConfig(
@@ -418,13 +470,18 @@ class AnvilAndAdam:
             chunk_shape = (cfg.chunk_size, *cfg.reshape[1:])
             self.banks[cfg.label] = AnvilBank(
                 label=cfg.label,
+                spectral_base=torch.empty(chunk_shape,dtype=torch.float32,device=device) if cfg.label in spec.BANKS else None,
+                spectral_x=torch.empty(chunk_shape,dtype=param.dtype,device=device) if cfg.label in spec.BANKS else None,
+                spectral_large=torch.tensor(spec.LARGE,device=device),
+                spectral_small=torch.tensor(spec.SMALL,device=device),
                 grad=torch.empty(chunk_shape, dtype=param.dtype, device=device),
                 **self.live_bank_state(cfg.label),
                 **self.bank_scalars.scalars(i),
                 eff_lr=self.bank_scalars.eff_lr(i),
                 beta2=cfg.beta2,
-                split_baddbmm=chunk_shape[-2] > SPLIT_BADDBMM_MIN_ROWS,
+                split_baddbmm=chunk_shape[-2] >= SPLIT_BADDBMM_MIN_ROWS,
                 red_dim=-1 if chunk_shape[-2] >= chunk_shape[-1] else -2,
+                margin=MOE_ANVIL_MARGIN if cfg.label == "moe_bank" else (float(os.environ.get("MLP_MARGIN_OVERRIDE", str(FROBENIUS_MARGIN))) if cfg.label == "mlp_bank" else FROBENIUS_MARGIN),
             )
 
     def live_bank_state(self, label: str) -> dict[str, Tensor]:
@@ -454,18 +511,20 @@ class AnvilAndAdam:
         """Launch async reduce for a parameter based on its comms policy."""
         p_cfg = self.param_cfgs[param]
         if p_cfg.comms == "sharded":
+            group = self.late_group if p_cfg.label in RS_LATE_LABELS else None
             if p_cfg.optim == "anvil":
                 # ANVIL: reshape before reduce_scatter, into the bank's persistent gradient buffer
                 grad_chunk = self.banks[p_cfg.label].grad
                 future = dist.reduce_scatter_tensor(
-                    grad_chunk, grad.view(p_cfg.reshape).contiguous(), op=dist.ReduceOp.AVG, async_op=True
+                    grad_chunk, grad.view(p_cfg.reshape).contiguous(), op=dist.ReduceOp.AVG, group=group,
+                    async_op=True
                 ).get_future()
                 self._reduce_futures[param] = (future, grad_chunk)
             else:
                 # Adam: simple reduce_scatter
                 grad_chunk = torch.empty_like(grad[:p_cfg.chunk_size])
                 future = dist.reduce_scatter_tensor(
-                    grad_chunk, grad, op=dist.ReduceOp.AVG, async_op=True
+                    grad_chunk, grad, op=dist.ReduceOp.AVG, group=group, async_op=True
                 ).get_future()
                 self._reduce_futures[param] = (future, grad_chunk)
 
@@ -483,18 +542,32 @@ class AnvilAndAdam:
                 param, p_slice.contiguous(), async_op=True
             ).get_future()
 
+    @torch.no_grad()
+    def land_bf16_replicas(self):
+        """MoE: the blocking all-gather of moe_bank's bf16 replica from the owners' shards (current: an update writes
+        its shard in place), the gather step() replaces with the fp8 publication. Before any reader of the full bf16
+        bank: the terminal decontraction norms, the validation."""
+        param = self._param_by_label["moe_bank"]
+        cfg = self.param_cfgs[param]
+        lo = self.rank * cfg.chunk_size
+        full = param.data.view(cfg.reshape)
+        dist.all_gather_into_tensor(full, full[lo:lo + cfg.chunk_size].contiguous())
+
     # -----------------------------------
     # State management
 
     def reset(self):
         """Reset ANVIL velocity/lane state and split_embed state (called on training reset)."""
         self.split_embed = False
+        self.pending_tied_fold = None
         for param, p_cfg in self.param_cfgs.items():
             if p_cfg.optim == "anvil":
                 p_state = self.param_states[param]
                 p_state["velocity"].zero_()
                 p_state["mantissa"].zero_()
                 p_state["lane_energy"].zero_()
+            elif p_cfg.label == "embed":
+                p_cfg.adam_betas = tuple(self.param_table["embed"]["adam_betas"])
 
     def copy_lm_state_to_embed(self):
         """
@@ -549,6 +622,49 @@ class AnvilAndAdam:
                     else:
                         p_state[k] = v
 
+    def launch_early_reduces(self, do_adam: bool, table_event: bool):
+        """EXACT_LEVERS=rsearly: launch the ANVIL banks' reduce-scatters right after the backward replay, before the host
+        queues the Adam gradient accumulation and the n-gram hold copy (step_graphs.py): a collective waits for whatever
+        the compute stream holds when it is launched. Their gradients are the backward's own buffers, untouched until the
+        next replay, so only the launch moves. step() skips what is already in flight.
+          - qk_bank, vo_bank (default group): every step; they lead its queue as before.
+          - moe_bank (late group): except on table-event steps, whose n-gram exchange leads that queue (record #360).
+          - mlp_bank (late group): only on non-Adam steps. On Adam steps lm_head's reduce-scatter, which needs the
+            accumulated gradient, goes before it, so that lm_head's update (early in work_order) does not wait for it."""
+        late = [] if table_event else [label for label in self.late_labels
+                                       if label in self.banks and (label != "mlp_bank" or not do_adam)]
+        for label in [label for label in self.scatter_order if label in self.banks and label not in self.late_labels] + late:
+            self._launch_label_reduce(label, do_adam)
+
+    def _launch_label_reduce(self, label: str, do_adam: bool):
+        """Phase 1 for one label: start its reduce, if it has one this step."""
+        param = self._param_by_label[label]
+        p_cfg = self.param_cfgs[param]
+        if param in self._reduce_futures:  # already launched (launch_early_reduces)
+            return
+
+        if p_cfg.optim == "adam" and not do_adam:
+            return
+        if param.grad is None or label in self.replicated_labels:
+            return
+
+        # lm_head when tied: aggregate embed.grad.T (tiled Triton transpose-add)
+        if label == "lm_head" and do_adam and not self.split_embed:
+            embed_param = self._embed_param
+            if self.pending_tied_fold is not None:
+                emb_acc, emb_g, lm_acc, lm_g = self.pending_tied_fold
+                assert lm_acc is param.grad and emb_acc is embed_param.grad, "tied fold: accumulators are not the live grads"
+                tied_grad_fold(emb_acc, emb_g, lm_acc, lm_g)
+                self.pending_tied_fold = None
+            elif embed_param is not None and embed_param.grad is not None:
+                transpose_add(embed_param.grad, param.grad)
+
+        # Skip embed when tied (copied from lm_head after gather)
+        if label == "embed" and not self.split_embed:
+            return
+
+        self._launch_reduce(param, param.grad)
+
     # -----------------------------------
     # Unified optimizer step with explicit ordering
 
@@ -570,9 +686,15 @@ class AnvilAndAdam:
         Flow (NCCL runs one stream in enqueue order and future.wait() is a stream wait, so the order
         in which collectives are launched is the comms schedule):
         0. Adam steps: the replicated params' flat all_reduce (perf/replicated_adam.py)
-        1. Scatter phase: Launch reduces in scatter_order (sparse_update.launch at SPARSE_UPDATE_LABEL)
+        1. Scatter phase: Launch reduces in scatter_order, except the RS_LATE_LABELS and the sparse
+           tables' (they depend on the backward alone, so they go out before the sparse payloads are
+           built: a collective waits for everything queued on the compute stream when it is launched).
+           Then sparse_update.launch_ngram (the exchange goes out the moment its payload exists), the
+           RS_LATE_LABELS reduce-scatters in work_order's order (same communicator, so they queue behind
+           it), and sparse_update.launch_value_embeds
         2. Work phase: Process updates in work_order
-           - Wait for reduce, compute update, launch gather
+           - Wait for reduce, compute update, launch gather (moe_bank: launch the owners' fp8 publication
+             instead, moe_publish; its bf16 replica is gathered by land_bf16_replicas before its readers)
            - the first replicated label runs every replicated param's update at once
            - sparse_update.update at SPARSE_UPDATE_LABEL
         3. Finalize phase: wait for the lm_head gather, sparse_update.finish, wait for the gathers
@@ -591,28 +713,16 @@ class AnvilAndAdam:
         if do_adam:
             self.replicated.launch_reduce()
 
-        # ===== Phase 1: Launch reduces in scatter_order =====
+        # ===== Phase 1: Launch reduces =====
         for label in self.scatter_order:
-            if label == SPARSE_UPDATE_LABEL and sparse_update is not None:
-                sparse_update.launch()
-            param = self._param_by_label[label]
-            p_cfg = self.param_cfgs[param]
-
-            if p_cfg.optim == "adam" and not do_adam:
-                continue
-            if param.grad is None or label in self.replicated_labels:
-                continue
-
-            # lm_head when tied: aggregate embed.grad.T (tiled Triton transpose-add)
-            if label == "lm_head" and do_adam and not self.split_embed:
-                if embed_param is not None and embed_param.grad is not None:
-                    transpose_add(embed_param.grad, param.grad)
-
-            # Skip embed when tied (copied from lm_head after gather)
-            if label == "embed" and not self.split_embed:
-                continue
-
-            self._launch_reduce(param, param.grad)
+            if label not in self.late_labels:  # the sparse label has no gradient: nothing to launch here
+                self._launch_label_reduce(label, do_adam)
+        if sparse_update is not None:
+            sparse_update.launch_ngram()
+        for label in self.late_labels:  # queued behind the n-gram exchange, in update order
+            self._launch_label_reduce(label, do_adam)
+        if sparse_update is not None:
+            sparse_update.launch_value_embeds()
 
         # ===== Phase 2: Process updates in work_order =====
         gather_futures = []
@@ -646,6 +756,15 @@ class AnvilAndAdam:
                 p_slice = self._adam_update(param, grad_chunk, p_cfg)
             else:
                 p_slice = self._anvil_update(p_cfg, grad_chunk)
+            # MoE: the expert bank leaves as its owners' fp8 rows and scales (the bf16 replica is gathered only
+            # before its readers, land_bf16_replicas); deferred like a bank gather when `moe_bank` is deferred.
+            if label == "moe_bank":
+                for gather_label, gather_fut in self.moe_publish():
+                    if label in deferred_labels:
+                        deferred_futures[gather_label] = gather_fut
+                    else:
+                        gather_futures.append(gather_fut)
+                continue
             # Launch gather for sharded params
             if p_cfg.comms == "sharded":
                 gather_fut = self._launch_gather(param, p_slice)
@@ -673,6 +792,7 @@ class AnvilAndAdam:
             fut.wait()
 
         self._reduce_futures.clear()
+        assert self.pending_tied_fold is None, "tied-gradient fold handed over but never run (lm_head reduce skipped?)"
 
         # Clear grads for updated params
         for param, p_cfg in self.param_cfgs.items():
@@ -703,9 +823,14 @@ class AnvilAndAdam:
         self._step_size_t.fill_(lr * (bias2 ** 0.5 / bias1))
         self._eff_wd_t.fill_(lr * lr * p_cfg.weight_decay * p_cfg.wd_mul)
 
+        # Pass both coefficients as runtime scalars for embed. Round each only after subtraction.
+        mix = 1 - beta2
+        if p_cfg.label == "embed":
+            beta2 = self._embed_beta2.fill_(beta2)
+            mix = self._embed_mix.fill_(mix)
         AnvilAndAdam._adam_update_step(
             p_slice, grad_chunk, p_state["exp_avg"], p_state["exp_avg_sq"],
-            beta1, beta2, p_cfg.eps, self._step_size_t, self._eff_wd_t
+            beta1, beta2, mix, p_cfg.eps, self._step_size_t, self._eff_wd_t
         )
 
         return p_slice
@@ -720,10 +845,10 @@ class AnvilAndAdam:
 
     @staticmethod
     @torch.compile(dynamic=False, fullgraph=True)
-    def _adam_update_step(p_slice, g_slice, exp_avg, exp_avg_sq, beta1, beta2, eps, step_size_t, eff_wd_t):
+    def _adam_update_step(p_slice, g_slice, exp_avg, exp_avg_sq, beta1, beta2, mix, eps, step_size_t, eff_wd_t):
         """Compiled Adam update step."""
         exp_avg.mul_(beta1).add_(g_slice, alpha=1 - beta1)
-        exp_avg_sq.mul_(beta2).addcmul_(g_slice, g_slice, value=1 - beta2)
+        exp_avg_sq.mul_(beta2).addcmul_(g_slice, g_slice, value=mix)
         update = exp_avg.div(exp_avg_sq.sqrt().add_(eps)).mul_(step_size_t)
         # Cautious weight decay
         mask = (update * p_slice) > 0
@@ -741,7 +866,9 @@ class AnvilAndAdam:
         """Apply the ANVIL update to this rank's slice of a bank. Returns the updated p_slice."""
         bank = self.banks[p_cfg.label]
         assert grad_chunk is bank.grad
+        self.monitor.begin(bank)
         self.bank_update(bank)
+        self.monitor.end(bank)
         return bank.p_slice
 
     @staticmethod
@@ -783,19 +910,125 @@ class AnvilAndAdam:
         eq_scale = lane_gain * (pre_norm / post_norm.clamp_min_(1e-10))
         return v_chunk.mul_(eq_scale.type_as(v_chunk))
 
+    @staticmethod
+    @torch.compile(dynamic=False, fullgraph=True)
+    def _equalize_and_decay_update(p, mantissa, v_chunk, lane_energy, beta2, red_dim, wd_tensor, lr_tensor, gate_src):
+        """Fused lane equalizer + sign-aligned cautious decay update without writing v_chunk back."""
+        assert p.dtype == mantissa.dtype == torch.uint16
+        lane_power = v_chunk.float().square().mean(dim=red_dim, keepdim=True)
+        lane_len = v_chunk.size(red_dim)
+        pre_norm = lane_power.sum(dim=(-2, -1), keepdim=True).mul_(lane_len).sqrt_()
+        lane_energy.lerp_(lane_power.to(dtype=lane_energy.dtype), 1 - beta2)
+        lane_gain = lane_energy.clamp_min(1e-10).rsqrt_()
+        post_power = (lane_power * lane_len) * lane_gain.float().square()
+        post_norm = post_power.sum(dim=(-2, -1), keepdim=True).sqrt_()
+        eq_scale = lane_gain * (pre_norm / post_norm.clamp_min_(1e-10))
+        update = (v_chunk * eq_scale.type_as(v_chunk)).float()
+        wd_factor, lr_factor = wd_tensor.to(torch.float32), lr_tensor.to(torch.float32)
+        p_precise_raw = (p.to(torch.uint32) << 16) | mantissa.to(torch.uint32)
+        p_precise = p_precise_raw.view(torch.float32)
+        aligned = (gate_src.float() * p_precise) >= 0
+        p_precise.copy_(p_precise - (p_precise * aligned * wd_factor * lr_factor) - (update * lr_factor))
+        p.copy_((p_precise_raw >> 16).to(torch.uint16))
+        mantissa.copy_(p_precise_raw.to(torch.uint16))
+
+
+
+@torch.compile(dynamic=False, fullgraph=True)
+def weight_direction_update(update, weight, gain):
+    """Approximate the leading weight singular pair, then scale its tangent update."""
+    w = weight.float()
+    direction = w.square().sum(dim=-1).argmax(dim=-1)
+    rows = direction[:, None, None].expand(-1, 1, w.size(-1))
+    v = w.gather(1, rows).transpose(-2, -1)
+    v = v * v.square().sum(dim=-2, keepdim=True).clamp_min(1e-20).rsqrt()
+    u = w @ v
+    u = u * u.square().sum(dim=-2, keepdim=True).clamp_min(1e-20).rsqrt()
+    v = w.transpose(-2, -1) @ u
+    v = v * v.square().sum(dim=-2, keepdim=True).clamp_min(1e-20).rsqrt()
+    d = update.float()
+    dv = d @ v
+    ud = u.transpose(-2, -1) @ d
+    # P_u D + D P_v - P_u D P_v, the fixed-rank manifold tangent projection.
+    tangent = u @ ud + (dv - u * (ud @ v)) @ v.transpose(-2, -1)
+    return (d + gain * tangent).to(update.dtype)
+
 
 def anvil_bank_update(bank: AnvilBank):
     """One bank's ANVIL update, from its reduce-scattered gradient (the body the optimizer-tail graphs capture)."""
     # 1. Twin-rail Nesterov momentum + ANVIL whitening cascade
-    v_chunk = anvil_cascade(
-        bank.grad, bank.velocity, bank.momentum,
-        split_baddbmm=bank.split_baddbmm,
-        fast_beta_t=bank.fast_beta, fast_weight_t=bank.fast_weight,
-    )
-    # 2. Equalize per-lane update energy
-    v_chunk = AnvilAndAdam._rail_equalizer(v_chunk, bank.lane_energy, bank.beta2, bank.red_dim)
-    # 3. Update the parameter in place, with weight decay gated on the slow rail's sign. eff_lr is per
-    #    matrix: MLP c_proj gets 2x, frozen matrices 0.
-    AnvilAndAdam._sign_aligned_decay_update(
-        bank.p_slice.view(torch.uint16), bank.mantissa, v_chunk, bank.eff_wd, bank.eff_lr, bank.velocity[1],
-    )
+    if bank.label != "moe_bank" or MOE_ANVIL_OPT:
+        # The same arithmetic as anvil_cascade, byte for byte (anvil_opt.py): the rails, the Nesterov blend and the
+        # bf16 cast in one pass, then the cascade from the Gram on.
+        x = bank.spectral_x if bank.label in spec.BANKS else torch.empty_like(bank.grad)
+        _ok.pre_fused(bank.grad, bank.velocity, x, bank.momentum, bank.fast_beta, bank.fast_weight)
+        maps = THREE_MAPS if bank.label in THREE_MAP_BANKS else ANVIL_MAPS
+        pmode = os.getenv("POLAR_MODE", "anvil3")
+        if pmode == "ozl":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536
+            v_chunk = polar_ozl_s65536(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_fy":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536_fusedy
+            v_chunk = polar_ozl_s65536_fusedy(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_bf16l":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_bf16l
+            v_chunk = polar_ozl_bf16l(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ps3":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ps3_64":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label, use_64=True)
+        elif pmode == "ps3_64_moe" and bank.label == "moe_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label, use_64=True)
+        elif pmode == "ps3_64_moe_mlp" and bank.label in ("moe_bank", "mlp_bank"):
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label, use_64=True)
+        elif pmode == "ps3_moe" and bank.label == "moe_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_mlp" and bank.label == "mlp_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536
+            v_chunk = polar_ozl_s65536(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_mlp_ps3_moe" and bank.label == "mlp_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536
+            v_chunk = polar_ozl_s65536(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_mlp_ps3_moe" and bank.label == "moe_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ps3
+            v_chunk = polar_ps3(x, margin=bank.margin, tag=bank.label)
+        elif pmode == "ozl_moe" and bank.label == "moe_bank":
+            from track_1_short.perf.kernels.ozl_polar import polar_ozl_s65536
+            v_chunk = polar_ozl_s65536(x, margin=bank.margin, tag=bank.label)
+        else:
+            v_chunk = _ok.polar(x, bank.split_baddbmm, maps, margin=bank.margin)
+    else:
+        # With MOE_ANVIL_OPT disabled, the expert bank runs anvil_cascade at its own margin.
+        v_chunk = anvil_cascade(
+            bank.grad, bank.velocity, bank.momentum,
+            split_baddbmm=bank.split_baddbmm,
+            fast_beta_t=bank.fast_beta, fast_weight_t=bank.fast_weight,
+            margin=bank.margin,
+        )
+    if bank.label in spec.BANKS:
+        old=spec.master(bank)
+    apply_tangent = bank.label == "mlp_bank" and MLP_TANGENT_GAIN != 0
+    if B3_OPT and not apply_tangent:
+        # 2+3. Fused per-lane energy equalizer + sign-aligned cautious decay update.
+        AnvilAndAdam._equalize_and_decay_update(
+            bank.p_slice.view(torch.uint16), bank.mantissa, v_chunk, bank.lane_energy,
+            bank.beta2, bank.red_dim, bank.eff_wd, bank.eff_lr, bank.velocity[1],
+        )
+    else:
+        # 2. Equalize per-lane update energy
+        v_chunk = AnvilAndAdam._rail_equalizer(v_chunk, bank.lane_energy, bank.beta2, bank.red_dim)
+        if apply_tangent:
+            v_chunk = weight_direction_update(v_chunk, bank.p_slice, MLP_TANGENT_GAIN)
+        # 3. Update the parameter in place, with weight decay gated on the slow rail's sign. eff_lr is per
+        #    matrix: MLP c_proj gets 2x, frozen matrices 0.
+        AnvilAndAdam._sign_aligned_decay_update(
+            bank.p_slice.view(torch.uint16), bank.mantissa, v_chunk, bank.eff_wd, bank.eff_lr, bank.velocity[1],
+        )
+
+    if bank.label in spec.BANKS:
+        spec.apply_filter(bank,x,old)
