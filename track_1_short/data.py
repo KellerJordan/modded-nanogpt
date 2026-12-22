@@ -1,9 +1,7 @@
 """Data loading: FineWeb .bin shards -> BOS-aligned varlen batches, plus the n-gram table row ids."""
 import glob
-import os
 import threading
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from itertools import pairwise
 from pathlib import Path
 from typing import NamedTuple
@@ -20,45 +18,32 @@ from track_1_short.ngram_table import ngram_row_ids
 from track_1_short.perf.pinned_batches import PinnedBatchStaging
 from track_1_short.schedule import TrainingSchedule
 
-HEADER_BYTES = 256 * 4
-# Parallel pread threads for a shard read. The first training shard and every validation shard are read
-# on the clock; one thread's readinto leaves the page cache / disk bandwidth underused (record #360).
-SHARD_READ_THREADS = 4
+BOS_ID = 50256
+BOS_PREFIX = 6_000_000
 
 
-def pread_parallel(fd: int, out: np.ndarray, offset: int, nbytes: int) -> int:
-    """Read nbytes at `offset` of fd into `out` (a contiguous array of exactly nbytes), split
-    SHARD_READ_THREADS ways over disjoint byte ranges. Returns the bytes read (short on EOF)."""
-    view = memoryview(out).cast("B")
-    assert len(view) == nbytes, f"buffer holds {len(view)} bytes, reading {nbytes}"
-
-    def read_range(lo: int, hi: int) -> int:
-        start = lo
-        while lo < hi:
-            n = os.preadv(fd, [view[lo:hi]], offset + lo)
-            if n == 0:
-                break  # EOF
-            lo += n
-        return lo - start
-
-    edges = [(nbytes * i) // SHARD_READ_THREADS for i in range(SHARD_READ_THREADS + 1)]
-    with ThreadPoolExecutor(SHARD_READ_THREADS) as pool:
-        return sum(pool.map(read_range, edges, edges[1:]))
-
-
-def _load_data_shard(file: Path):
-    header = torch.from_file(str(file), False, 256, dtype=torch.int32) # header is 256 int32
+def _load_data_shard(file: Path) -> Tensor:
+    # Map the file privately. Ranks share the page cache and validation touches only its own slices.
+    # The raw shard never goes to the GPU: batches are packed and cast on the host first.
+    shard = torch.from_file(str(file), shared=False, size=file.stat().st_size // 2, dtype=torch.uint16)
+    header_tokens = 256 * 2  # 256 int32 header words in units of uint16
+    assert shard.numel() >= header_tokens, "truncated data header"
+    header = shard[:header_tokens].view(torch.int32)
     assert header[0] == 20240520, "magic number mismatch in the data .bin file"
     assert header[1] == 1, "unsupported version"
-    num_tokens = int(header[2]) # number of tokens (claimed)
-    with file.open("rb", buffering=0) as f:
-        tokens = torch.empty(num_tokens, dtype=torch.uint16, pin_memory=True) # avoid pin_memory copy by @YouJiacheng
-        # straight into the array: avoids a bytes->array copy (@YouJiacheng)
-        nbytes = pread_parallel(f.fileno(), tokens.numpy(), HEADER_BYTES, 2 * num_tokens)
-        assert nbytes == 2 * num_tokens, "number of tokens read does not match header"
-    return tokens
+    num_tokens = int(header[2])
+    assert 0 <= num_tokens <= shard.numel() - header_tokens, "number of tokens read does not match header"
+    return shard[header_tokens:header_tokens + num_tokens]
 
-BOS_ID = 50256
+
+def _bos_indices(tokens: Tensor) -> np.ndarray:
+    # Bound the boolean scratch space to 1 MiB even when scanning a 100M-token shard.
+    ids = tokens.numpy()
+    chunk = 1 << 20
+    if ids.size <= chunk:
+        return np.flatnonzero(ids == BOS_ID)
+    return np.concatenate([start + np.flatnonzero(ids[start:start + chunk] == BOS_ID)
+                           for start in range(0, ids.size, chunk)])
 
 
 class Batch(NamedTuple):
@@ -86,26 +71,19 @@ class Shard:
         self.world_size = world_size
         self.i = 0
 
-        # Partial index now, full index async
-        self.bos_idx = (tokens[:6_000_000] == BOS_ID).nonzero(as_tuple=True)[0].to(torch.int64).cpu().numpy()
-        self._full_idx = None
-        self._ready = threading.Event()
+        # Scan the prefix now and the remainder in the background.
+        self.bos_idx = _bos_indices(tokens[:BOS_PREFIX])
         self._loader_thread = threading.Thread(target=self._scan)
         self._loader_thread.start()
 
     def _scan(self):
-        self._full_idx = (self.tokens == BOS_ID).nonzero(as_tuple=True)[0].to(torch.int64).cpu().numpy()
-        self._ready.set()
-
-    def _maybe_switch(self):
-        # Switch to full index as soon as async scan completes
-        if self.bos_idx is not self._full_idx and self._ready.is_set():
-            self._loader_thread.join()
-            self.bos_idx = self._full_idx
+        tail = _bos_indices(self.tokens[BOS_PREFIX:])
+        self._full_idx = np.concatenate((self.bos_idx, tail + BOS_PREFIX))
 
     def next_batch(self, num_tokens_local: int, max_seq_len: int):
-        self._maybe_switch()
-        n = len(self.bos_idx)
+        # Read Python ints without copying the index or doing NumPy scalar arithmetic per document.
+        bos = memoryview(self.bos_idx)
+        last = len(bos) - 1
         starts = [[] for _ in range(self.world_size)]
         ends = [[] for _ in range(self.world_size)]
 
@@ -113,12 +91,20 @@ class Shard:
         for r in range(self.world_size):
             cur_len = 0
             while cur_len <= num_tokens_local:
-                if idx >= n:
-                    raise StopIteration("Insufficient BOS ahead; hit tail of shard.")
-                cur = self.bos_idx[idx]
+                if idx >= last:
+                    # The last known document needs the next BOS to determine its end.
+                    if self._loader_thread is not None:
+                        self._loader_thread.join()
+                        self._loader_thread = None
+                        self.bos_idx = self._full_idx
+                        bos = memoryview(self.bos_idx)
+                        last = len(bos) - 1
+                    if idx > last:
+                        raise StopIteration("Insufficient BOS ahead; hit tail of shard.")
+                cur = bos[idx]
                 starts[r].append(cur)
                 idx += 1
-                end = min(self.bos_idx[idx] if idx < n else self.size,
+                end = min(bos[idx] if idx <= last else self.size,
                           cur + max_seq_len,
                           cur + num_tokens_local - cur_len + 1)
                 ends[r].append(end)
@@ -208,7 +194,7 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
             _inputs = buf[:-1].view(num_tokens_local, )
             _targets = buf[1:].view(num_tokens_local, )
 
-            cum_lengths = torch.nonzero(_inputs == BOS_ID)[:, 0]
+            cum_lengths = torch.from_numpy(_bos_indices(_inputs))
             pos += num_tokens
 
 
