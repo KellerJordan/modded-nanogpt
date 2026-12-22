@@ -152,6 +152,23 @@ def split_attention_segments(cum_lengths: Tensor, cap: int) -> Tensor:
             for end in (*range(start + cap, stop, cap), stop)]
     return torch.tensor(ends, dtype=cum_lengths.dtype)
 
+def pack_documents(tokens: Tensor, starts, ends):
+    # Copy adjacent documents in one slice. Only truncation leaves gaps in the shard.
+    data = tokens.numpy()
+    spans = []
+    start = starts[0]
+    for end, next_start in zip(ends, starts[1:]):
+        if end != next_start:
+            spans.append(data[start:end])
+            start = next_start
+    spans.append(data[start:ends[-1]])
+    buf = torch.from_numpy(np.concatenate(spans))
+
+    # Attention still needs every document boundary, even inside a contiguous span.
+    lengths = np.subtract(ends, starts)
+    lengths[-1] -= 1  # the last token is only a target
+    return buf[:-1], buf[1:], torch.from_numpy(lengths.cumsum())
+
 def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_len: int, staging: PinnedBatchStaging,
                                align_to_bos: bool = True):
     # align_to_bos: each sequence begins with Beginning of Sequence token, sequences truncated to max_seq_len
@@ -179,7 +196,6 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
         if align_to_bos:
             try:
                 seq_starts, seq_ends = shard.next_batch(num_tokens_local, max_seq_len)
-                start_idxs, end_idxs = torch.tensor(seq_starts[rank]), torch.tensor(seq_ends[rank])
             except StopIteration:
                 # This shard is exhausted, load the next one in the next loop iteration.
                 shard = next_shard_getter()
@@ -190,11 +206,7 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
                     next_shard_getter = None  # no more shards to preload
                 continue
 
-            buf = torch.cat([tokens[i:j] for i, j in zip(start_idxs, end_idxs)])
-            _inputs = buf[:-1]
-            _targets = buf[1:]
-            end_idxs[-1] -= 1  # last document was too long to account for _targets offset
-            cum_lengths = (end_idxs - start_idxs).cumsum(0)
+            _inputs, _targets, cum_lengths = pack_documents(tokens, seq_starts[rank], seq_ends[rank])
             if max_seq_len > VIRTUAL_SEQ_CAP:
                 cum_lengths = split_attention_segments(cum_lengths, VIRTUAL_SEQ_CAP)
                 assert len(cum_lengths) < max_num_docs, f"{len(cum_lengths)} attention segments overflow the {max_num_docs}-row cu_seqlens table"
