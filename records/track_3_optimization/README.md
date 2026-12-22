@@ -51,6 +51,10 @@ torchrun --standalone --nproc_per_node=$(nvidia-smi -L | wc -l) records/track_3_
 
 Note: [Beware that](https://github.com/KellerJordan/modded-nanogpt/issues/268) on A100, using `torch==2.10` with `torch.compile` enabled will lead to `nan`s.
 
+To regenerate the benchmark figures with Matplotlib installed, run
+`python records/track_3_optimization/make_figures.py` from the repository root.
+The figures are written to this directory's `img/` folder, regardless of the working directory.
+
 ## Notable results history
 
 | # | Steps to 3.28 | Evidence | Description | Date | Log | Contributors |

@@ -8,6 +8,8 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.offsetbox import AnchoredOffsetbox, DrawingArea, HPacker, TextArea, VPacker
 
+BENCHMARK_DIR = Path(__file__).resolve().parent
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument(
@@ -161,8 +163,8 @@ def plot_results(ax, plot_results, target_label_x, title_date):
 
 
 def get_logfile_paths(logfile):
-    path = Path(f'results/{logfile}.txt')
-    if path.parent == Path('results'):
+    path = BENCHMARK_DIR / 'results' / f'{logfile}.txt'
+    if path.parent == BENCHMARK_DIR / 'results':
         return [path]
     return sorted(path.parent.glob('*.txt'))
 
@@ -201,7 +203,7 @@ def average_runs(runs):
 
 readme_rows = {}
 log_link_pattern = re.compile(r'\[log\]\((results/[^)]+)\)')
-with open('README.md', 'r') as f:
+with open(BENCHMARK_DIR / 'README.md', 'r') as f:
     for line in f:
         if not (line.startswith('| ') and len(line) > 2 and line[2].isdigit()):
             continue
@@ -261,7 +263,7 @@ for suffix in ["wr", "best"]:
     ax.set_ylim(3.2, 3.85)
     fig.tight_layout()
     shift_legend_left_half_width(ax, legend)
-    fig.savefig(f'img/figure_{suffix}.png', bbox_inches='tight', bbox_extra_artists=[legend])
+    fig.savefig(BENCHMARK_DIR / f'img/figure_{suffix}.png', bbox_inches='tight', bbox_extra_artists=[legend])
 
     # Generate zoomed-in figure
     zoom_min_step = 2800
@@ -284,4 +286,4 @@ for suffix in ["wr", "best"]:
         ax.set_ylim(min(zoom_losses) - zoom_margin, max(zoom_losses) + zoom_margin)
     fig.tight_layout()
     shift_legend_left_half_width(ax, legend)
-    fig.savefig(f'img/zoomed_figure_{suffix}.png', bbox_inches='tight', bbox_extra_artists=[legend])
+    fig.savefig(BENCHMARK_DIR / f'img/zoomed_figure_{suffix}.png', bbox_inches='tight', bbox_extra_artists=[legend])
