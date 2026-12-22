@@ -117,10 +117,12 @@ class RowOwners:
         self.first_row = rank * self.rows_per_rank
         # np.searchsorted(want, bounds) cuts a sorted want list by owner.
         self.bounds = np.arange(world_size + 1, dtype=np.int64) * self.rows_per_rank
+        # Match the int32 row IDs so np.searchsorted doesn't widen the entire want list on every pull.
+        self.host_bounds = self.bounds.astype(np.int32) if num_rows <= np.iinfo(np.int32).max else self.bounds
 
     def request(self, want: Tensor, want_host: np.ndarray) -> RowPull:
         """Stage 1: cut the sorted want list by owner and start the count exchange (async, gloo)."""
-        cuts = np.searchsorted(want_host, self.bounds)
+        cuts = np.searchsorted(want_host, self.host_bounds)
         send_counts = np.diff(cuts)
         lo, hi = int(cuts[self.rank]), int(cuts[self.rank + 1])
         send_counts[self.rank] = 0
