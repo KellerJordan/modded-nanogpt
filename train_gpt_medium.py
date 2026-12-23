@@ -1303,22 +1303,30 @@ class DataPreloader:
         self.world_size = world_size
         self.thread = None
         self.data = None
-        self.ready = threading.Event()
+        self.error = None
 
-    def _load(self):
-        tokens = _load_data_shard(next(self.file_iter))
-        self.data = (tokens, BOSFinder(tokens, self.world_size))
-        self.ready.set()
+    def _load(self, file):
+        try:
+            tokens = _load_data_shard(file)
+            self.data = (tokens, BOSFinder(tokens, self.world_size))
+        except BaseException as exc:
+            self.error = exc
 
     def start(self):
-        self.ready.clear()
-        self.thread = threading.Thread(target=self._load)
+        file = next(self.file_iter, None)
+        if file is None:
+            self.thread = None
+            return
+        self.error = None
+        self.thread = threading.Thread(target=self._load, args=(file,))
         self.thread.start()
 
     def get(self):
-        if self.thread:
-            self.ready.wait()
-            self.thread.join()
+        if self.thread is None:
+            raise RuntimeError("Ran out of training shards") from None
+        self.thread.join()
+        if self.error is not None:
+            raise self.error
         return self.data
 
 def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_len: int, grad_accum_steps: int = 1, align_to_bos: bool = True):
