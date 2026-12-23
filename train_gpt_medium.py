@@ -32,6 +32,11 @@ import triton.language as tl
 from torch import Tensor, nn
 from triton_kernels import XXT, XTX, ba_plus_cAA, FusedSoftcappedCrossEntropy, transpose_add, transpose_copy
 
+from selective_fp8_mlp import selective_fp8_down
+
+# Embed every additional project module in the run log.
+code += "\n# === selective_fp8_mlp.py ===\n" + Path(__file__).with_name("selective_fp8_mlp.py").read_text()
+
 dynamo.config.recompile_limit = 64
 
 
@@ -1439,8 +1444,11 @@ class GPT(nn.Module):
             # MLP: inline F.linear + relu().square() + F.linear
             mlp_in = norm(x)
             mlp_h = F.linear(mlp_in, mlp_fcs[i].type_as(mlp_in))
-            mlp_h = F.relu(mlp_h).square()  # https://arxiv.org/abs/2109.08668v2
-            mlp_out = F.linear(mlp_h, mlp_projs[i].T.type_as(mlp_h))
+            if self.training:
+                mlp_out = selective_fp8_down(mlp_h, mlp_projs[i].type_as(mlp_h))
+            else:
+                mlp_h = F.relu(mlp_h).square()
+                mlp_out = F.linear(mlp_h, mlp_projs[i].T.type_as(mlp_h))
             if next_resid_mlp_gate is not None:
                 x = next_resid_mlp_gate * x + next_post_mlp_gate * mlp_out
                 next_resid_mlp_gate = None
