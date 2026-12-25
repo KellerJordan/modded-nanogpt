@@ -245,8 +245,8 @@ def poly_gram(A, alpha, beta, out):
 @torch.compile(dynamic=False, fullgraph=True)
 def gram_norm(X, A, margin: float = 1.05):
     """The stock normalization of the cascade, verbatim: unit-ish Frobenius scale from the Gram trace."""
-    tr = A.diagonal(dim1=-2, dim2=-1).float().sum(-1)[..., None, None]
-    d = tr.sqrt() * margin + 1e-6
+    # METRON-S4: Schatten-4 norm ||X||_S4 = ||A||_F^{1/2} >= sigma_max(X) (0 extra GEMMs, tighter 3-step conditioning)
+    d = A.float().square().sum(dim=(-2, -1))[..., None, None].pow(0.25) * margin + 1e-6
     X = (X.float() / d).bfloat16()
     A = (A.float() / d.square()).bfloat16()
     return X, A
@@ -255,8 +255,8 @@ def gram_norm(X, A, margin: float = 1.05):
 @torch.compile(dynamic=False, fullgraph=True)
 def gram_norm_dup(X, A, margin: float = 1.05):
     """gram_norm that also returns a second copy of the normalized X (one more store in the same kernel)."""
-    tr = A.diagonal(dim1=-2, dim2=-1).float().sum(-1)[..., None, None]
-    d = tr.sqrt() * margin + 1e-6
+    # METRON-S4: Schatten-4 norm ||X||_S4 = ||A||_F^{1/2} >= sigma_max(X) (0 extra GEMMs, tighter 3-step conditioning)
+    d = A.float().square().sum(dim=(-2, -1))[..., None, None].pow(0.25) * margin + 1e-6
     X = (X.float() / d).bfloat16()
     A = (A.float() / d.square()).bfloat16()
     return X, A, X.clone()

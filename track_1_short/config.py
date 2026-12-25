@@ -73,7 +73,7 @@ TAPER_DURATION = 0.025
 # Trimmed by 4 steps (52 -> 48, 1049 total, preserving mod-4 parity) with centered mask-aware SSMax.
 # Trimmed by 24 more (48 -> 24, 1499 total on the 1455-step schedule, same mod-4 parity) with WINDOW_SCHEDULE below,
 # the hit-scaled sparse Adam and the paired-head reach cap.
-SCHEDULE_GROWTH_STEPS = 24
+SCHEDULE_GROWTH_STEPS = 20
 SCHEDULE_GROWTH_STAGE = 2
 # The CPLM <copy> gate (perf/kernels/cplm.py) is the vocabulary's first padding row, so lm_head needs no new row;
 # the sampled softmax always keeps it in its candidate set (sampled_softmax.py).
