@@ -131,15 +131,21 @@ class RowOwners:
         work = dist.all_to_all_single(recv, send, async_op=True)
         return RowPull(want=want, lo=lo, hi=hi, send_counts=send_counts.tolist(), counts_exchange=(work, recv, send))
 
-    def exchange_ids(self, pull: RowPull):
+    def exchange_ids(self, pull: RowPull, *, keep_peer_rows: bool = True):
         """Stage 2: wait for the counts, then send each owner the ids we want from it (async)."""
         work, recv, _ = pull.counts_exchange
         work.wait()
         pull.counts_exchange = None
         pull.recv_counts = recv.tolist()
-        pull.peer_want = pull.peer_rows()
-        pull.asked, pull.ids_exchange = all_to_all_rows(pull.peer_want, pull.send_counts, pull.recv_counts,
-                                                        async_op=True)
+        if keep_peer_rows:
+            pull.peer_want = pull.peer_rows()
+            pull.asked, pull.ids_exchange = all_to_all_rows(
+                pull.peer_want, pull.send_counts, pull.recv_counts, async_op=True)
+            return
+        pull.asked = pull.want.new_empty(sum(pull.recv_counts))
+        ins = send_views(pull.want, pull.lo, pull.hi, pull.send_counts, self.rank)
+        outs = packed_views(pull.asked, pull.recv_counts, self.rank)
+        pull.ids_exchange = dist.all_to_all(outs, ins, async_op=True)
 
     def _serve(self, pull: RowPull, shard: Tensor) -> Tensor:
         """The rows asked of us, from `shard` (this rank's rows, as they are now), in pull.asked order."""

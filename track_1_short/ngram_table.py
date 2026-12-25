@@ -261,7 +261,7 @@ class NgramTable:
         return self.owners.request(want, want_host)
 
     def exchange_ids(self, pull: RowPull):
-        self.owners.exchange_ids(pull)
+        self.owners.exchange_ids(pull, keep_peer_rows=False)
 
     def land(self, pull: RowPull):
         """Stage 3: fetch the peers' rows from their shards as they are now, and write the pulled rows
