@@ -142,8 +142,9 @@ class TailAverages:
 
     @torch.no_grad()
     def ship(self):
-        """Write the accumulators into the weights, gather the shards, and restore the norms."""
-        norms_before = torch.stack([self._param(l).data.float().norm() for l in DECONTRACTION_LABELS])
+        """Write the accumulators into the weights, restore norms on each rank's shard, and gather."""
+        sq_before = torch.stack([torch.linalg.vector_norm(self._own_shard(l), dtype=torch.float32).square()
+                                 for l in DECONTRACTION_LABELS])
         shipped = []
         for acc in self.accumulators_in_ship_order():
             for label in acc.labels:
@@ -154,17 +155,24 @@ class TailAverages:
                 shard.copy_(avg.to(shard.dtype) if b is None else torch.lerp(shard.float(), avg, b).to(shard.dtype))
                 if label not in shipped:
                     shipped.append(label)
-        # Each rank wrote only its own shard: one gather per shipped weight reassembles it.
+        sq_after = torch.stack([torch.linalg.vector_norm(self._own_shard(l), dtype=torch.float32).square()
+                                for l in DECONTRACTION_LABELS])
+        sq = torch.cat([sq_before, sq_after])
+        dist.all_reduce(sq, op=dist.ReduceOp.SUM)
+        n_dec = len(DECONTRACTION_LABELS)
+        norms_before, norms_after = sq[:n_dec].sqrt(), sq[n_dec:].sqrt()
+        ratios = torch.where(norms_after > 0, norms_before / norms_after, torch.ones_like(norms_after)).tolist()
+        for label, ratio in zip(DECONTRACTION_LABELS, ratios):
+            self._own_shard(label).mul_(ratio)
+        # Each rank wrote and rescaled its own shard: enqueue all shipped gathers before waiting.
+        works = []
         for label in shipped:
             p = self._param(label)
             cfg = self.optimizer.param_cfgs[p]
             full = p.data.view(cfg.reshape) if cfg.optim == "anvil" else p.data
-            dist.all_gather_into_tensor(full, self._own_shard(label))
-        norms_after = torch.stack([self._param(l).data.float().norm() for l in DECONTRACTION_LABELS])
-        # Python-float ratios, so the product rounds to bf16 once, on the store.
-        ratios = torch.where(norms_after > 0, norms_before / norms_after, torch.ones_like(norms_after)).tolist()
-        for label, ratio in zip(DECONTRACTION_LABELS, ratios):
-            self._param(label).data.mul_(ratio)
+            works.append(dist.all_gather_into_tensor(full, self._own_shard(label), async_op=True))
+        for w in works:
+            w.wait()
 
     def accumulators_in_ship_order(self):
         """bank-blend last: on vo/mlp it lerps from the already-shipped tail average."""
