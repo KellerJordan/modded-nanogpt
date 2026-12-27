@@ -33,9 +33,12 @@ from torch import Tensor, nn
 from triton_kernels import XXT, XTX, ba_plus_cAA, FusedSoftcappedCrossEntropy, transpose_add, transpose_copy
 
 from selective_fp8_mlp import selective_fp8_down
+from shape_aware_fp8_mlp import fused_fp8_mlp, fp8_qkv_forward
+
 
 # Embed every additional project module in the run log.
 code += "\n# === selective_fp8_mlp.py ===\n" + Path(__file__).with_name("selective_fp8_mlp.py").read_text()
+code += "\n# === shape_aware_fp8_mlp.py ===\n" + Path(__file__).with_name("shape_aware_fp8_mlp.py").read_text()
 
 dynamo.config.recompile_limit = 64
 
@@ -1107,6 +1110,7 @@ class AttnArgs:
     attn_gate_w: torch.Tensor
     ve_gate_w: torch.Tensor
     precomputed_ve_gate: torch.Tensor | None = None
+    qkv_fp8: bool = False
 
 import hashlib
 from kernels import get_kernel
@@ -1145,7 +1149,12 @@ class CausalSelfAttention(nn.Module):
         seqlens, attn_scale, bm_size = attn_args.seqlens, attn_args.attn_scale, attn_args.bm_size
         attn_gate_w, ve_gate_w = attn_args.attn_gate_w, attn_args.ve_gate_w
 
-        q, k, v = F.linear(x, sa_lambdas[0] * qkvo_w[:self.dim * 3].type_as(x)).view(B, T, 3 * self.num_heads, self.head_dim).chunk(3, dim=-2)
+        qkv_weight = sa_lambdas[0] * qkvo_w[:self.dim * 3].type_as(x)
+        if self.training and attn_args.qkv_fp8 and T >= 49152:
+            qkv = fp8_qkv_forward(x, qkv_weight)
+        else:
+            qkv = F.linear(x, qkv_weight)
+        q, k, v = qkv.view(B, T, 3 * self.num_heads, self.head_dim).chunk(3, dim=-2)
         if is_mudd:
             v = v + v_mudd
         q, k = norm(q), norm(k) # QK norm @Grad62304977
@@ -1414,6 +1423,7 @@ class GPT(nn.Module):
                 attn_gate_w=ag[i],
                 ve_gate_w=ve_gates[i],
                 precomputed_ve_gate=next_ve_gate,
+                qkv_fp8=(ws_long <= 13),
             )
             next_ve_gate = None
             if i in skip_out:
@@ -1443,10 +1453,14 @@ class GPT(nn.Module):
                 x = x + attn_out
             # MLP: inline F.linear + relu().square() + F.linear
             mlp_in = norm(x)
-            mlp_h = F.linear(mlp_in, mlp_fcs[i].type_as(mlp_in))
             if self.training:
-                mlp_out = selective_fp8_down(mlp_h, mlp_projs[i].type_as(mlp_h))
+                if mlp_in.numel() // mlp_in.shape[-1] >= 32768:
+                    mlp_out = fused_fp8_mlp(mlp_in, mlp_fcs[i].type_as(mlp_in), mlp_projs[i].type_as(mlp_in))
+                else:
+                    mlp_h = F.linear(mlp_in, mlp_fcs[i].type_as(mlp_in))
+                    mlp_out = selective_fp8_down(mlp_h, mlp_projs[i].type_as(mlp_h))
             else:
+                mlp_h = F.linear(mlp_in, mlp_fcs[i].type_as(mlp_in))
                 mlp_h = F.relu(mlp_h).square()
                 mlp_out = F.linear(mlp_h, mlp_projs[i].T.type_as(mlp_h))
             if next_resid_mlp_gate is not None:
@@ -2070,6 +2084,8 @@ print0("Compiling model and warming up kernels (~7 minutes on first execution)",
 # Warmup the training kernels, then re-initialize the state so we aren't cheating
 initial_state = dict(model=copy.deepcopy(model.state_dict()),
                      optimizer=training_manager.get_state()) # save the initial state
+initial_yarn = {name: getattr(model.yarn, name).clone() for name in ("cos", "sin", "angular_freq")}
+initial_yarn_scale = model.yarn.attn_scale
 train_loader = distributed_data_generator(args.train_files, args.train_bs_schedule[0], args.train_max_seq_len, grad_accum_steps=grad_accum_steps)
 val_loader = distributed_data_generator(args.val_files, args.val_batch_size, -1, grad_accum_steps=grad_accum_steps, align_to_bos=False)
 
@@ -2096,6 +2112,27 @@ print0("Resetting Model", console=True)
 model.zero_grad(set_to_none=True)
 model.load_state_dict(initial_state["model"])
 training_manager.reset(initial_state["optimizer"])
+for name, value in model.state_dict().items():
+    assert torch.equal(value, initial_state["model"][name]), name
+restored_optimizer = training_manager.optimizer.state_dict()["param_states"]
+state_tensor_count = 0
+for parameter, state in initial_state["optimizer"]["param_states"].items():
+    for name, value in state.items():
+        actual = restored_optimizer[parameter][name]
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(value, actual), (parameter, name)
+            state_tensor_count += 1
+        else:
+            assert value == actual, (parameter, name)
+for name, value in initial_yarn.items():
+    assert torch.equal(value, getattr(model.yarn, name)), name
+assert initial_yarn_scale == model.yarn.attn_scale
+assert not training_manager.optimizer.split_embed
+if _sparse_comms_active():
+    assert np.count_nonzero(training_manager.row_update_mask) == 0
+print0(f"warmup_reset_verified model_tensors={len(initial_state['model'])} optimizer_tensors={state_tensor_count} yarn=True sparse_mask=True", console=True)
+del restored_optimizer, initial_yarn, initial_yarn_scale
+
 del val_loader, train_loader, initial_state
 model.train()
 
@@ -2106,6 +2143,8 @@ train_loader = distributed_data_generator(args.train_files, args.train_bs_schedu
 
 gc.collect()
 
+# Formal-period memory includes training and all validation.
+torch.cuda.reset_peak_memory_stats()
 training_time_ms = 0
 # start the clock
 torch.cuda.synchronize()
@@ -2165,4 +2204,7 @@ for step in range(train_steps + 1):
 
 print0(f"peak memory allocated: {torch.cuda.max_memory_allocated() // 1024 // 1024} MiB "
        f"reserved: {torch.cuda.max_memory_reserved() // 1024 // 1024} MiB", console=True)
+formal_memory = torch.tensor([torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()], dtype=torch.int64, device=device)
+dist.all_reduce(formal_memory, op=dist.ReduceOp.MAX)
+print0(f"formal_peak_bytes allocated={formal_memory[0].item()} reserved={formal_memory[1].item()} world_size={world_size}", console=True)
 dist.destroy_process_group()
