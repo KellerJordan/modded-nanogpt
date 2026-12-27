@@ -142,6 +142,7 @@ class BackgroundCanonicalMask:
         self.print0 = print0
         self.buf = self.ranks = self.pid = None
         self.pinned = False
+        self._h2d_ev = self._bcast_work = self._unreg_future = None
         if owner:
             self.buf = torch.empty(vocab_size, vocab_size // 8, dtype=torch.uint8).share_memory_()
             self.ranks = tiktoken.get_encoding("gpt2")._mergeable_ranks  # cached, but takes a lock
@@ -196,3 +197,52 @@ class BackgroundCanonicalMask:
                 torch.cuda.cudart().cudaHostUnregister(self.buf.data_ptr())
         dist.broadcast(out, 0)
         self.buf = self.ranks = None
+
+    def start_h2d(self, out: Tensor, copy_stream: torch.cuda.Stream):
+        """Wait for child process and start non-blocking H2D on copy_stream (rank 0)."""
+        self.wait()
+        self._h2d_ev = self._bcast_work = self._unreg_future = None
+        if self.buf is not None:
+            with torch.cuda.stream(copy_stream):
+                out.copy_(self.buf, non_blocking=True)
+            self._h2d_ev = torch.cuda.Event()
+            self._h2d_ev.record(copy_stream)
+
+    def launch_broadcast(self, out: Tensor, pool=None):
+        """Launch async broadcast once H2D has landed, and unregister the pinned host buffer on-clock."""
+        if self._h2d_ev is not None:
+            torch.cuda.current_stream().wait_event(self._h2d_ev)
+        self._bcast_work = dist.broadcast(out, 0, async_op=True)
+        if self.buf is not None and self.pinned and pool is not None:
+            ev, buf, device = self._h2d_ev, self.buf, out.device
+            def _unreg():
+                with torch.cuda.device(device):
+                    if ev is not None:
+                        ev.synchronize()
+                    cudart = torch.cuda.cudart()
+                    err = cudart.cudaHostUnregister(buf.data_ptr())
+                    if err != cudart.cudaError.success:
+                        raise RuntimeError(f"cudaHostUnregister failed ({err})")
+            self._unreg_future = pool.submit(_unreg)
+
+    def finish_collect(self, out: Tensor):
+        """Wait for async broadcast and host-buffer unregistration (falling back to sync collect if needed)."""
+        if self._bcast_work is None:
+            self.wait()
+            self.collect(out)
+            return
+        self._bcast_work.wait()
+        self._bcast_work = None
+        if self._unreg_future is not None:
+            self._unreg_future.result()
+            self._unreg_future = None
+            self.pinned = False
+        elif self.buf is not None and self.pinned:
+            if self._h2d_ev is not None:
+                self._h2d_ev.synchronize()
+            cudart = torch.cuda.cudart()
+            err = cudart.cudaHostUnregister(self.buf.data_ptr())
+            if err != cudart.cudaError.success:
+                raise RuntimeError(f"cudaHostUnregister failed ({err})")
+            self.pinned = False
+        self.buf = self.ranks = self._h2d_ev = None

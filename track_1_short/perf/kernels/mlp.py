@@ -60,20 +60,26 @@ def linear_relu_square_kernel(a_desc, b_desc, c_desc, aux_desc,
     num_tiles = num_pid_m * num_pid_n
 
     # Epilogue scalars load once per CTA, above the tile loop: no store target ever aliases them.
+    FAST_FP8_FWD: tl.constexpr = USE_FP8 and FORWARD and EMIT_F8 and (not STORE_PRE) and (not STORE_POST_BF)
     if USE_FP8:
         dequant_scale = tl.load(dequant_scale_ptr)
     else:
         dequant_scale = 1.0
-    if EMIT_F8:
-        inv_post_scale = 1.0 / tl.load(post_scale_ptr)
-    else:
-        inv_post_scale = 1.0
-    if FORWARD:
-        post_scale = 1.0
-        inv_dpre_scale = 1.0
-    else:
+    if FAST_FP8_FWD:
         post_scale = tl.load(post_scale_ptr)
-        inv_dpre_scale = 1.0 / tl.load(dpre_scale_ptr)
+        q_mul = dequant_scale * tl.sqrt(1.0 / post_scale)
+        inv_post_scale = 1.0
+        dpre_scale = 1.0
+    elif not FORWARD:
+        post_scale = tl.load(post_scale_ptr)
+        dpre_scale = tl.load(dpre_scale_ptr)
+        q_mul = (2.0 * dequant_scale / dpre_scale) * tl.sqrt(post_scale)
+        inv_post_scale = 1.0
+    else:
+        post_scale = 1.0
+        dpre_scale = 1.0
+        q_mul = 1.0
+        inv_post_scale = (1.0 / tl.load(post_scale_ptr)) if EMIT_F8 else 1.0
 
     for tile_id in tl.range(start_pid, num_tiles, NUM_SMS, flatten=True):
         pid_m = tile_id // num_pid_n
@@ -88,14 +94,33 @@ def linear_relu_square_kernel(a_desc, b_desc, c_desc, aux_desc,
             b = b_desc.load([offs_bn, offs_k])
             accumulator = tl.dot(a, b.T, accumulator)
 
-        if USE_FP8:
+        if USE_FP8 and (not FAST_FP8_FWD) and FORWARD:
             accumulator *= dequant_scale
 
         acc = tl.reshape(accumulator, (BLOCK_SIZE_M, 2, BLOCK_SIZE_N // 2))
         acc = tl.permute(acc, (0, 2, 1))
         acc0, acc1 = tl.split(acc)
 
-        if FORWARD:
+        if FAST_FP8_FWD:
+            # Fold dequant_scale and 1/sqrt(post_scale) into one scalar multiply before ReLU^2,
+            # avoiding per-element bf16 roundtrips and scaling only the scalar tile amax.
+            # Requires strictly positive delayed scales (enforced by model/gpt.py scale floors).
+            r0 = tl.maximum(acc0 * q_mul, 0.0)
+            q0f = r0 * r0
+            q0 = tl.minimum(q0f, 448.0).to(tl.float8e4nv)
+            aux_f8_desc.store([offs_am, offs_bn], q0)
+            if EMIT_T:
+                aux_t_desc.store([offs_bn, offs_am], tl.trans(q0))
+            r1 = tl.maximum(acc1 * q_mul, 0.0)
+            q1f = r1 * r1
+            q1 = tl.minimum(q1f, 448.0).to(tl.float8e4nv)
+            aux_f8_desc.store([offs_am, offs_bn + BLOCK_SIZE_N // 2], q1)
+            if EMIT_T:
+                aux_t_desc.store([offs_bn + BLOCK_SIZE_N // 2, offs_am], tl.trans(q1))
+            # atomic_max, not a loop-carried scalar: tl.range(flatten=True) does not guarantee those.
+            tile_max = tl.max(tl.max(tl.maximum(q0f, q1f), axis=1), axis=0) * post_scale
+            tl.atomic_max(post_amax_ptr, tile_max)
+        elif FORWARD:
             c0 = acc0.to(dtype)                      # pre (bf16-rounded)
             if STORE_PRE:
                 c_desc.store([offs_am, offs_bn], c0)
@@ -120,26 +145,24 @@ def linear_relu_square_kernel(a_desc, b_desc, c_desc, aux_desc,
                 aux_f8_desc.store([offs_am, offs_bn + BLOCK_SIZE_N // 2], q1)
                 if EMIT_T:
                     aux_t_desc.store([offs_bn + BLOCK_SIZE_N // 2, offs_am], tl.trans(q1))
-                # atomic_max, not a loop-carried scalar: tl.range(flatten=True) does not guarantee those.
                 tile_max = tl.max(tl.max(tl.maximum(c0_post.to(tl.float32), c1_post.to(tl.float32)), axis=1), axis=0)
                 tl.atomic_max(post_amax_ptr, tile_max)
         else:
             # aux is the e4m3 post: one [BM, BN] TMA box, re-split exactly like the accumulator.
+            # Fold 2 * dequant_scale * sqrt(post_scale) / dpre_scale into q_mul above the loop.
             aux_tile = aux_w_desc.load([offs_am, offs_bn])
             aux_tile = tl.reshape(aux_tile, (BLOCK_SIZE_M, 2, BLOCK_SIZE_N // 2))
             aux_tile = tl.permute(aux_tile, (0, 2, 1))
             a0_raw, a1_raw = tl.split(aux_tile)
-            c0 = (2.0 * acc0 * tl.sqrt(a0_raw.to(tl.float32) * post_scale)).to(dtype)
-            c1 = (2.0 * acc1 * tl.sqrt(a1_raw.to(tl.float32) * post_scale)).to(dtype)
-            c0f = c0.to(tl.float32)
-            c1f = c1.to(tl.float32)
-            q0 = tl.maximum(tl.minimum(c0f * inv_dpre_scale, 57344.0), -57344.0).to(tl.float8e5)
-            q1 = tl.maximum(tl.minimum(c1f * inv_dpre_scale, 57344.0), -57344.0).to(tl.float8e5)
+            q0f = (acc0 * q_mul) * tl.sqrt(a0_raw.to(tl.float32))
+            q1f = (acc1 * q_mul) * tl.sqrt(a1_raw.to(tl.float32))
+            q0 = tl.maximum(tl.minimum(q0f, 57344.0), -57344.0).to(tl.float8e5)
+            q1 = tl.maximum(tl.minimum(q1f, 57344.0), -57344.0).to(tl.float8e5)
             c_f8_desc.store([offs_am, offs_bn], q0)
             c_f8_desc.store([offs_am, offs_bn + BLOCK_SIZE_N // 2], q1)
             c_t_desc.store([offs_bn, offs_am], tl.trans(q0))
             c_t_desc.store([offs_bn + BLOCK_SIZE_N // 2, offs_am], tl.trans(q1))
-            tile_max = tl.max(tl.max(tl.maximum(tl.abs(c0f), tl.abs(c1f)), axis=1), axis=0)
+            tile_max = tl.max(tl.max(tl.maximum(tl.abs(q0f), tl.abs(q1f)), axis=1), axis=0) * dpre_scale
             tl.atomic_max(dpre_amax_ptr, tile_max)
 
 
@@ -288,7 +311,7 @@ def linear_relu_square(a, b, aux=None, a_f8=None, b_f8=None, dequant_scale_ptr=N
 
     key = (FORWARD, use_fp8, emit_f8, emit_t, store_pre, store_post_bf,
            BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, num_warps)
-    num_stages = _lrs_stage_cache.get(key, 4 if (FORWARD and not (emit_f8 or emit_t)) else 3)
+    num_stages = _lrs_stage_cache.get(key, 4 if FORWARD else 3)
     grid = (min(NUM_SMS, triton.cdiv(M, BLOCK_SIZE_M) * triton.cdiv(N, BLOCK_SIZE_N)), )
 
     def launch(stages):

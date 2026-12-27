@@ -248,27 +248,42 @@ class NgramTable:
         """Cache slots of `row_ids` ([2T] int32, device), all of which `pull` fetched."""
         return torch.searchsorted(pull.want, row_ids, out_int32=True)
 
-    def eval_pulls(self, row_id_batches: list[Tensor]) -> list[RowPull]:
-        """Pulls for eval batches (device row ids): the want lists are built on the device and all
-        batches' counts go in ONE exchange (record #360's batched validation fill). Not yet landed."""
-        wants = [torch.unique(ids) for ids in row_id_batches]  # sorted
-        bounds = torch.from_numpy(self.owners.bounds).to(self.device)
-        cuts = torch.stack([torch.searchsorted(w.to(torch.int64), bounds) for w in wants]).cpu().numpy()
+    def _exchange_eval_pulls(self, wants: list[Tensor], cuts: np.ndarray) -> list[RowPull]:
+        """Exchange counts in one collective, then pipeline all batches' row-id exchanges."""
         send = cuts[:, 1:] - cuts[:, :-1]              # [batches, world]
         send[:, self.rank] = 0
         send_t = torch.from_numpy(np.ascontiguousarray(send.T))  # row r: what we ask rank r, per batch
         recv_t = torch.empty_like(send_t)
         dist.all_to_all_single(recv_t, send_t)
         recv = recv_t.numpy().T
-        pulls = []
+        pulls, works = [], []
         for b, want in enumerate(wants):
             assert want.shape[0] <= self.cache.shape[0], f"{want.shape[0]} rows overflow ngram_cache"
+            send_counts, recv_counts = send[b].tolist(), recv[b].tolist()
             pull = RowPull(want=want.to(torch.int32), lo=int(cuts[b, self.rank]), hi=int(cuts[b, self.rank + 1]),
-                           send_counts=send[b].tolist(), recv_counts=recv[b].tolist())
+                           send_counts=send_counts, recv_counts=recv_counts)
             pull.peer_want = pull.peer_rows()
-            pull.asked = all_to_all_rows(pull.peer_want, pull.send_counts, pull.recv_counts)
+            asked = torch.empty(sum(recv_counts), dtype=pull.peer_want.dtype, device=self.device)
+            works.append(dist.all_to_all_single(asked, pull.peer_want, output_split_sizes=recv_counts,
+                                                input_split_sizes=send_counts, async_op=True))
+            pull.asked = asked
             pulls.append(pull)
+        for w in works:
+            w.wait()
         return pulls
+
+    def eval_pulls(self, row_id_batches: list[Tensor]) -> list[RowPull]:
+        """Pulls for eval batches (device row ids): the want lists are built on the device and all
+        batches' counts go in ONE exchange (record #360's batched validation fill). Not yet landed."""
+        wants = [torch.unique(ids) for ids in row_id_batches]  # sorted
+        bounds = torch.from_numpy(self.owners.bounds).to(self.device)
+        cuts = torch.stack([torch.searchsorted(w.to(torch.int64), bounds) for w in wants]).cpu().numpy()
+        return self._exchange_eval_pulls(wants, cuts)
+
+    def eval_pulls_precomputed(self, wants_cpu: list[np.ndarray], cuts: np.ndarray) -> list[RowPull]:
+        """Same as eval_pulls, using CPU-precomputed sorted int32 want arrays and owner cuts."""
+        wants = [torch.from_numpy(w.astype(np.int32, copy=False)).to(self.device, non_blocking=True) for w in wants_cpu]
+        return self._exchange_eval_pulls(wants, cuts)
 
     def load_eval_batch(self, row_ids: Tensor) -> Tensor:
         """Pull one eval batch's rows into the cache; returns its slots."""

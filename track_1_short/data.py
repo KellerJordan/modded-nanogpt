@@ -277,3 +277,50 @@ class ScheduledBatches:
         assert next(iter(self.ahead)) == step, f"step {step} taken out of order"
         del self.ahead[step]
         return batch
+
+
+def prepare_val_batches_cpu(filename_pattern: str, val_tokens: int, val_batch_size: int,
+                            rank: int, world_size: int, owner_bounds: np.ndarray):
+    """Read the exact validation tokens needed and build all val batches + n-gram want lists on CPU.
+
+    Returns None if validation would cross a shard boundary (caller falls back to val_loader).
+    """
+    from track_1_short.ngram_table import sorted_unique_rows
+    assert val_tokens % val_batch_size == 0 and val_batch_size % world_size == 0
+    files = [Path(f) for f in sorted(glob.glob(filename_pattern))]
+    assert len(files) >= 1, f"No val files matching {filename_pattern}"
+    file = files[0]
+    header = torch.from_file(str(file), False, 256, dtype=torch.int32)
+    assert header[0] == 20240520 and header[1] == 1
+    num_tokens = int(header[2])
+    need_tokens = val_tokens + 1
+    # Match distributed_data_generator(align_to_bos=False): it advances shards at pos + num_tokens + 1 >= len(tokens).
+    if need_tokens >= num_tokens:
+        return None
+    with file.open("rb", buffering=0) as f:
+        tokens = torch.empty(need_tokens, dtype=torch.uint16)
+        nbytes = pread_parallel(f.fileno(), tokens.numpy(), HEADER_BYTES, 2 * need_tokens)
+        assert nbytes == 2 * need_tokens
+    val_steps = val_tokens // val_batch_size
+    num_tokens_local = val_batch_size // world_size
+    max_num_docs = cu_seqlens_rows(num_tokens_local)
+    batches_cpu = []
+    wants_cpu = []
+    pos = 0
+    for _ in range(val_steps):
+        pos_local = pos + rank * num_tokens_local
+        buf = tokens[pos_local: pos_local + num_tokens_local + 1]
+        _inputs = buf[:-1].view(num_tokens_local, )
+        _targets = buf[1:].view(num_tokens_local, )
+        cum_lengths = torch.nonzero(_inputs == BOS_ID)[:, 0]
+        pos += val_batch_size
+        _cum_lengths = torch.full((max_num_docs,), num_tokens_local, dtype=torch.int32)
+        _cum_lengths[0] = 0
+        _cum_lengths[1:len(cum_lengths) + 1] = cum_lengths.to(torch.int32)
+        _inputs = _inputs.to(dtype=torch.int32)
+        _targets = _targets.to(dtype=torch.int64)
+        _ngram_ids = ngram_row_ids(_inputs)
+        batches_cpu.append((_inputs, _targets, _cum_lengths, _ngram_ids))
+        wants_cpu.append(sorted_unique_rows([_ngram_ids.numpy()]))
+    cuts = np.stack([np.searchsorted(w.astype(np.int64), owner_bounds) for w in wants_cpu])
+    return batches_cpu, wants_cpu, cuts

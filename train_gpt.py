@@ -16,6 +16,7 @@ from track_1_short.run_log import log_environment, read_source, start_run_log
 # Read the source ASAP, for the run log.
 code = read_source(sys.argv[0])
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import gc
 import time
@@ -38,7 +39,7 @@ from track_1_short.config import (
     WS_POST_YARN_EXT,
     Hyperparameters,
 )
-from track_1_short.data import ScheduledBatches, cu_seqlens_rows, distributed_data_generator
+from track_1_short.data import Batch, ScheduledBatches, cu_seqlens_rows, distributed_data_generator, prepare_val_batches_cpu
 from track_1_short.distributed import setup_distributed
 from track_1_short.model.gpt import ATTN_BANK_ORDER, FP8_EXACT_SCALE_CALLS, GPT
 from track_1_short.model.prefix_prediction import build_prefix_table_bucket
@@ -111,6 +112,16 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
     # lm_head is Adam-updated, i.e. only on Adam steps, so its fp8 copies only change then.
     deferred_gathers.hand_over(gathers, refresh_lm=training_manager.is_adam_step(step))
     batches.take(step)
+
+
+def _upload_val_batches(batches_cpu, batch_staging: PinnedBatchStaging) -> list[Batch]:
+    """Copy CPU-prepared validation batches to device via PinnedBatchStaging (fresh device tensors per batch)."""
+    val_batches = []
+    for _inp, _tgt, _cum, _ng in batches_cpu:
+        inp, tgt, cum, ng = batch_staging.upload(_inp, _tgt, _cum, _ng)
+        val_batches.append(Batch(inputs=inp, targets=tgt, cum_seqlens=cum, ngram_ids=ng,
+                                 ngram_ids_cpu=_ng.numpy(), targets_cpu=_tgt, inputs_cpu=_inp.numpy()))
+    return val_batches
 
 
 def main():
@@ -259,6 +270,9 @@ def main():
     step_graphs.seal()
     optimizer_graphs.seal()
     fp8_refresh.seal()
+    # Warm up the int64 MAX NCCL all_reduce kernel on the dummy -1 prefix_table off the clock;
+    # the real prefix table is still constructed and reduced inside the timed region.
+    dist.all_reduce(model.prefix_table, op=dist.ReduceOp.MAX)
     torch.cuda.synchronize()
     # Every address a graph baked, before the reset: the reset must restore state in place.
     addresses = baked_addresses(uncompiled_model, training_manager.optimizer, step_graphs)
@@ -290,9 +304,26 @@ def main():
 
     # The canonical mask is only needed by the final validation, so rank 0 builds it in a child
     # process while we train, and model.canon_mask stays all-zero == no masking until then, which
-    # is what the intermediate validations run with. Only the buffer is allocated here; the build
-    # is started below the clock, so its whole cost -- not just its use -- lands in the timed region.
+    # is what intermediate validations run with. Only the buffer is allocated here; the build starts
+    # inside the timed region (at canon_start_step in final-only runs, or right after t0 otherwise).
     canon_mask_builder = BackgroundCanonicalMask(model.vocab_size, owner=env.master_process, print0=print0)
+    # Overlap final-val prep and canonical-mask transfer only when there are no intermediate
+    # validations (preserving exact intermediate-val masking and clock-pause semantics) and enough
+    # steps for all five trigger points to be strictly ordered.
+    overlap_final = (args.val_loss_every == 0) and (training_schedule.total_steps >= 120)
+    canon_copy_stream = torch.cuda.Stream(device=env.device) if overlap_final else None
+    val_prep_pool = None  # created lazily after canon_mask_builder.start() forks
+    val_prep_future = None
+    val_preloaded = None
+    # Empirically placed inside the timed loop: canon_start_step (660) forks once Stage 2's GPU
+    # queue hides the ~60ms fork; val_prep (-60) finishes well before val_upload (-4, using 5 of 16
+    # PinnedBatchStaging slots alongside the final 4 train steps); canon H2D (-24) completes before
+    # async broadcast + on-clock host unregister (-14).
+    canon_start_step = min(660, training_schedule.total_steps - 120)
+    val_prep_step = training_schedule.total_steps - 60
+    canon_h2d_step = training_schedule.total_steps - 24
+    canon_bcast_step = training_schedule.total_steps - 14
+    val_upload_step = training_schedule.total_steps - 4
 
     # No cyclic GC inside the timed loop: a multi-ms generation-2 pause on one rank stalls every rank at
     # the next collective. What survives until now is frozen out of all future scans; the garbage the
@@ -309,7 +340,8 @@ def main():
     # start the clock
     torch.cuda.synchronize()
     t0 = time.perf_counter()
-    canon_mask_builder.start()
+    if not overlap_final:
+        canon_mask_builder.start()
     # Prefix-token table build, inside the timed region. The tokenizer was loaded at import
     # (get_encoding is cached in tiktoken's registry), so this pays only the table construction,
     # split across ranks: each builds one token bucket and the max over ranks is the whole table.
@@ -333,8 +365,11 @@ def main():
                 training_manager.apply_final_ws_ext()
                 # Both on the clock: the wait in case the build is somehow not done, and the copy
                 # and broadcast of the result because they are part of the mask's cost.
-                canon_mask_builder.wait()
-                canon_mask_builder.collect(model.canon_mask)
+                if overlap_final:
+                    canon_mask_builder.finish_collect(model.canon_mask)
+                else:
+                    canon_mask_builder.wait()
+                    canon_mask_builder.collect(model.canon_mask)
                 # On the clock: evaluate (and keep) the tail-averaged weights, not the final iterate.
                 # The ship also gathers value_embeds whole.
                 tail_averages.ship()
@@ -345,14 +380,27 @@ def main():
                 value_embed_pull.gather_replica()
             uncompiled_model.complete_yarn_tables()
             # On the clock (record #360): the table has no replica, so reading the val batches and pulling
-            # their n-gram rows is part of the run's cost. The cache holds one batch, so the untimed loop
-            # below lands each batch's rows again (same routes, no new exchange) right before its forward.
+            # their n-gram rows is part of the run's cost. For the final validation, batch reading and
+            # want-list prep were started inside the timed loop and overlapped with late training steps.
             assert args.val_tokens % args.val_batch_size == 0
             val_steps = args.val_tokens // args.val_batch_size
-            val_loader_iter = val_loader()
-            val_batches = [next(val_loader_iter) for _ in range(val_steps)]
-            del val_loader_iter
-            val_pulls = ngram_table.eval_pulls([batch.ngram_ids for batch in val_batches])
+            prepped = None
+            if last_step and overlap_final:
+                if val_preloaded is not None:
+                    prepped, val_preloaded = val_preloaded, None
+                elif val_prep_future is not None:
+                    res, val_prep_future = val_prep_future.result(), None
+                    if res is not None:
+                        batches_cpu, wants_cpu, cuts = res
+                        prepped = (_upload_val_batches(batches_cpu, batch_staging), wants_cpu, cuts)
+            if prepped is not None:
+                val_batches, wants_cpu, cuts = prepped
+                val_pulls = ngram_table.eval_pulls_precomputed(wants_cpu, cuts)
+            else:
+                val_loader_iter = val_loader()
+                val_batches = [next(val_loader_iter) for _ in range(val_steps)]
+                del val_loader_iter
+                val_pulls = ngram_table.eval_pulls([batch.ngram_ids for batch in val_batches])
             for pull in val_pulls:
                 ngram_table.land(pull)
             # stop the clock
@@ -387,6 +435,24 @@ def main():
             break
 
         # --------------- TRAINING SECTION -----------------
+        if overlap_final:
+            if step == canon_start_step:
+                canon_mask_builder.start()
+            if step == val_prep_step:
+                val_prep_pool = ThreadPoolExecutor(max_workers=1)
+                val_prep_future = val_prep_pool.submit(
+                    prepare_val_batches_cpu, args.val_files, args.val_tokens, args.val_batch_size,
+                    env.rank, env.world_size, ngram_table.owners.bounds,
+                )
+            if step == canon_h2d_step:
+                canon_mask_builder.start_h2d(model.canon_mask, canon_copy_stream)
+            if step == canon_bcast_step:
+                canon_mask_builder.launch_broadcast(model.canon_mask, val_prep_pool)
+            if step == val_upload_step and val_prep_future is not None:
+                res, val_prep_future = val_prep_future.result(), None
+                if res is not None:
+                    batches_cpu, wants_cpu, cuts = res
+                    val_preloaded = (_upload_val_batches(batches_cpu, batch_staging), wants_cpu, cuts)
         train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, batches, deferred_gathers,
                    step, uncompiled_model.lm_head_f8_col, prefetch_next=step + 1 < training_schedule.total_steps)
         tail_averages.tick(step)
@@ -396,6 +462,8 @@ def main():
             approx_training_time_ms = training_time_ms + 1000 * (time.perf_counter() - t0)
             print0(f"step:{step+1}/{training_schedule.total_steps} train_time:{approx_training_time_ms:.0f}ms step_avg:{approx_training_time_ms/(step + 1):.2f}ms", console=True)
 
+    if val_prep_pool is not None:
+        val_prep_pool.shutdown(wait=True)
     gc.enable()
     if args.run_evals:
         model.eval()
