@@ -1,6 +1,6 @@
-# Track 1 | Packed short-window attention and overlap on #453 (25.522 s)
+# Track 1 | 25.522 s on 8×H100 with packed attention and overlap (−415 ms vs #453)
 
-This work was carried out at **Shanghai Innovation Institute** as part of the **Convex and Nonlinear Optimization** course.
+This work is part of the final project for the **Convex and Nonlinear Optimization** course at **Shanghai Innovation Institute** (上海创智学院).
 
 The same-node mean changed from **25.937250 s to 25.522000 s**. The candidate was faster in **16/16** pairs. Mean Δ was **-415.250 ms** (-1.601%), with a 95% paired t interval of [-439.70, -390.80] ms.
 
