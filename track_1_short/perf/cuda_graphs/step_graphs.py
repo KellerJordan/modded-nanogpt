@@ -51,6 +51,7 @@ from track_1_short.ngram_table import MAX_CYCLE_STEPS, NGRAM_DIM, NgramTable
 from track_1_short.optim.anvil import AnvilAndAdam
 from track_1_short.perf.cuda_graphs.capture_plan import StepGraphKey
 from track_1_short.perf.cuda_graphs.capture_support import WARM_ITERATIONS
+from track_1_short.perf.kernels.copy_inputs import copy_static_inputs
 from track_1_short.perf.value_embed_pull import ValueEmbedPull
 
 # The self-check compares scalar losses of two runs of the same kernels; atomics in the loss kernels
@@ -161,8 +162,7 @@ class StepGraphs:
         assert self._attn_scales() == cs.attn_scales, f"step {step}: YaRN attention scale moved"
         # The candidate buffers of one P are allocated once, so the same object means the same addresses.
         assert cfg.sampled_loss is cs.cfg.sampled_loss
-        for dst, src in zip(cs.static.buffers(), step_inputs(batch, ngram_slots, cfg)):
-            dst.copy_(src)
+        copy_static_inputs(step_inputs(batch, ngram_slots, cfg), cs.static.buffers())
         cs.forward.replay()
         if not fresh and key in self.unchecked:
             # Not on the capture visit: the buffers would still hold the batch the capture recorded with.

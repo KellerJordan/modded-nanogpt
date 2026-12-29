@@ -157,6 +157,7 @@ def main():
         ngram_dim=NGRAM_DIM,
         world_size=env.world_size,
         device=env.device,
+        ngram_cache_rows=2 * MAX_CYCLE_STEPS * max_step_tokens,
     ).cuda()
     attn_widths = {layer: (model.attn_qk_dim(layer), model.attn_v_dim(layer)) for layer in ATTN_BANK_ORDER}
     print0(

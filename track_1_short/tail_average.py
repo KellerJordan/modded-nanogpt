@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.distributed as dist
 
-from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
+from track_1_short.ngram_table import NGRAM_ADAM_PERIOD8_START
 from track_1_short.perf.kernels.lerp import lerp_upcast_
 
 TAIL_EMA_WINDOW = 298
@@ -35,9 +35,9 @@ TAIL_AVG_PERIOD = 4
 TAIL_AVG_RATE = 4.0 / 53.0  # record #360's tuned lerp rate per tick (it is not derived from the window)
 
 VALUE_EMBED_AVG_WINDOW = 250
-# value_embeds updates every 4th step throughout the window (TailAverages asserts it), so this is the
-# tail-avg rate at the same tick spacing (record #360).
-VALUE_EMBED_AVG_RATE = TAIL_AVG_RATE
+# value_embeds updates every 8th step throughout the window (TailAverages asserts it), so compound
+# TAIL_AVG_RATE over two period-4 intervals to preserve the exact continuous-time EMA time constant.
+VALUE_EMBED_AVG_RATE = 1.0 - (1.0 - TAIL_AVG_RATE) ** 2
 
 BANK_BLEND_WINDOW = 298
 BANK_BLEND_PERIOD = 4  # ticks every 4th step (record #360)
@@ -81,8 +81,8 @@ class TailAverages:
     def __init__(self, optimizer, rank: int, value_embed_updates: Callable[[int], bool], total_steps: int):
         """value_embed_updates(step): whether step's optimizer step wrote value_embeds (its update events).
         Ticking on any other step would re-sample a value the accumulator already holds."""
-        # The value-embed average's rate assumes the period-4 update cadence over its whole window.
-        assert total_steps - VALUE_EMBED_AVG_WINDOW >= NGRAM_ADAM_PERIOD4_START
+        # The value-embed average's rate assumes the period-8 update cadence over its whole window.
+        assert total_steps - VALUE_EMBED_AVG_WINDOW >= NGRAM_ADAM_PERIOD8_START
         self.optimizer = optimizer
         self.rank = rank
         self.total_steps = total_steps
