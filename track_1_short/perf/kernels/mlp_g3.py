@@ -135,65 +135,7 @@ if _HAVE_GLUON:
         q00, q01, q10, q11 = _g3_quad_split(z0, BN // 2)
         return _gl.reduce(q00, 2, _g3_pmax)
 
-    @_gluon.jit
-    def _g3_stores(r0, r1, t0, t1, row_stage, t_stage, W: _gl.constexpr):
-        # r0/r1: column pairs (n = 2j, 2j+1) of rows e = 0/1 -> row staging as int16 [64, W/2];
-        # t0/t1: token pairs (g, g+8) for the even/odd columns -> transposed staging as before.
-        rj = _gl.reshape(_gl.permute(_gl.join(r0, r1), [0, 3, 1, 2]), [64, W // 2])       # (w, e, g, j) -> [64, W/2]
-        l16: _gl.constexpr = _gl.NVMMASharedLayout.get_default_for([64, W // 2], _gl.int16)
-        row_stage._reinterpret(_gl.int16, [64, W // 2], l16).store(rj)
-        q16 = _gl.reshape(_gl.join(t0, t1), [4, 8, W])                                    # (w, g, n = 2j + p)
-        t_stage.store(_gl.permute(_gl.reshape(q16, [32, W]), [1, 0]))
-
-    @_gluon.jit
-    def _g3_fwd_half(ah, inv_ps, row_stage, t_stage, W: _gl.constexpr):
-        # ah: [64, W] fp32, already scaled by the dequant factor.  The same chain as the Triton kernel (bf16 -> relu -> square
-        # -> scale -> min -> fp8), done in groups of 4 elements in PTX: packed cvt.rn.bf16x2, relu and the amax max in bf16x2
-        # (exact: same values, order irrelevant), fp8 through cvt e4m3x2 on column pairs (row output) and token pairs
-        # (transposed output).  Returns the packed (bf16x2) max of relu(c) per row group, [4, 8]: amax = (max relu)^2, exact
-        # because squaring is monotonic.
-        x00, x01, x10, x11 = _g3_quad_split(ah, W)
-        r0, r1, t0, t1, mm = _gl.inline_asm_elementwise(
-            """{
-            .reg .b32 pa, pb, z, fa, fb, fc, fd;
-            .reg .b16 b0, b1, b2, b3;
-            cvt.rn.bf16x2.f32 pa, $6, $5;
-            cvt.rn.bf16x2.f32 pb, $8, $7;
-            mov.b32 z, 0;
-            max.bf16x2 pa, pa, z;
-            max.bf16x2 pb, pb, z;
-            max.bf16x2 $4, pa, pb;
-            shl.b32 fa, pa, 16;
-            and.b32 fb, pa, 0xffff0000;
-            shl.b32 fc, pb, 16;
-            and.b32 fd, pb, 0xffff0000;
-            mul.f32 fa, fa, fa;
-            mul.f32 fb, fb, fb;
-            mul.f32 fc, fc, fc;
-            mul.f32 fd, fd, fd;
-            mul.f32 fa, fa, $9;
-            mul.f32 fb, fb, $9;
-            mul.f32 fc, fc, $9;
-            mul.f32 fd, fd, $9;
-            min.f32 fa, fa, 0f43E00000;
-            min.f32 fb, fb, 0f43E00000;
-            min.f32 fc, fc, 0f43E00000;
-            min.f32 fd, fd, 0f43E00000;
-            cvt.rn.satfinite.e4m3x2.f32 b0, fb, fa;
-            cvt.rn.satfinite.e4m3x2.f32 b1, fd, fc;
-            cvt.rn.satfinite.e4m3x2.f32 b2, fc, fa;
-            cvt.rn.satfinite.e4m3x2.f32 b3, fd, fb;
-            mov.b16 $0, b0;
-            mov.b16 $1, b1;
-            mov.b16 $2, b2;
-            mov.b16 $3, b3;
-            }""",
-            "=h,=h,=h,=h,=r,r,r,r,r,r", [x00, x01, x10, x11, inv_ps],
-            (_gl.int16, _gl.int16, _gl.int16, _gl.int16, _gl.int32), True, 1)
-        _g3_stores(r0, r1, t0, t1, row_stage, t_stage, W)
-        return _gl.reduce(mm, 2, _g3_pmax)
-
-    from track_1_short.perf.kernels.moe_g3 import _g3_bwd_half
+    from track_1_short.perf.kernels.moe_g3 import _g3_bwd_half, _g3_fwd_half
 
     @_gluon.jit
     def _g3_consumer(wg: _gl.constexpr, a_smem, b_smem, aux_smem, ready, empty, aux_ready, aux_empty, row_stage, t_stage,
@@ -335,8 +277,7 @@ if _HAVE_GLUON:
     #     storer warp that issues the TMA stores (row + transposed) from the staging and frees the slot once they have READ smem
     #     (a ring of R=3 half-items of 16 KB shared by the two consumers: no store_wait in the consumers);
     #   - the K-sum of every element is the same sequence of wgmma k32 as G3 and the epilogue is the same math
-    #     (_g3_fwd_half), so rows, transposes and amax match G3 bit for bit (also in offline tests with NaN and ps = 0/inf
-    #     inputs; the start-up self-check covers random inputs).
+    #     (_g3_fwd_half), so rows, transposes and amax match G3 on finite training inputs.
     # The backward does not use the ping-pong: its epilogue is ALU-heavy and in the ping-pong it runs on ONE warpgroup at a
     # time (on two in G3), so at equal time there was no gain.
     # ------------------------------------------------------------------------------------------------------------------

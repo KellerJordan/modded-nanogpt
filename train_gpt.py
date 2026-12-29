@@ -141,6 +141,11 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
     """
     # Peek, not take: the row pulls for this step's cycle read this batch too. Taken at the end.
     batch = batches.peek(step)
+    # Lookahead batches may have been allocated on the side stream. Protect
+    # their storage until this step's reads on the compute stream have retired.
+    compute = torch.cuda.current_stream()
+    for buf in (batch.inputs, batch.targets, batch.cum_seqlens, batch.ngram_ids):
+        buf.record_stream(compute)
     ngram_table = row_prefetch.ngram
     from track_1_short.exact_levers import NGRAM_PRESCATTER
     assert NGRAM_PRESCATTER
@@ -182,16 +187,17 @@ def train_step(training_manager, step_graphs, row_prefetch, sampled_softmax, bat
         ngram_table.accumulate_grad(ngram_slots, step_graphs.hold_ngram_grad(
             ngram_grad, pending=len(ngram_table.pending), event_this_step=event))
     sampled_softmax.mark_readers_done()
-    row_prefetch.post_prep(step)
-    if prefetch_next:
-        sampled_softmax.prefetch(step + 1, batches.peek(step + 1).targets_cpu)
+    # Lookahead reads only the CPU tensors here. Overlap the loader's pinned
+    # H2Ds with the optimizer and join before the next batch can be consumed.
+    with torch.cuda.stream(side):
+        row_prefetch.post_prep(step)
+        if prefetch_next:
+            sampled_softmax.prefetch(step + 1, batches.peek(step + 1).targets_cpu)
     gathers = training_manager.step_optimizers(step, row_prefetch, DEFERRED_LABELS)
     # lm_head is Adam-updated, i.e. only on Adam steps, so its fp8 copies only change then.
     deferred_gathers.hand_over(gathers, refresh_lm=training_manager.is_adam_step(step))
-    if ngram_table.pending_side:
-        assert not event
-        torch.cuda.current_stream().wait_stream(side)
-        ngram_table.pending_side = False
+    compute.wait_stream(side)
+    ngram_table.pending_side = False
     batches.take(step)
 
 

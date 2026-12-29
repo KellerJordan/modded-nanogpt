@@ -426,6 +426,11 @@ choices.update({
     (2048, 512, 49152, 28, 29, 14, 0): 0,
     (2048, 512, 49152, 29, 28, 14, 0): 0,
     (49152, 512, 2048, 29, 28, 14, 0): 1,
+    # Stage 0 dW, stratified Stage 2 logits, and the full-vocabulary taper dX.
+    # run() checks each choice byte-for-byte and falls back before capture.
+    (512, 10240, 16384, 28, 29, 14, 0): 1,
+    (24576, 12288, 512, 28, 28, 28, 1): 6,
+    (40960, 512, 50304, 29, 28, 14, 0): 0,
     # sampled_head wg (fp32) & forward logits (e4m3fn)
     (10240, 512, 4096, 29, 28, 0, 0): 0,
     (50304, 512, 12288, 29, 28, 0, 0): 1,

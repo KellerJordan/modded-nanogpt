@@ -112,6 +112,18 @@ def live_key(batch: Batch, cfg: ForwardScheduleConfig) -> StepGraphKey:
     )
 
 
+def _foreach_by_dtype(op, pairs):
+    # A mixed bf16/fp32 list makes foreach launch one copy or add per tensor.
+    # Each accumulator is independent and has the dtype of its graph output.
+    groups = {}
+    for acc, grad in pairs:
+        dst, src = groups.setdefault(acc.dtype, ([], []))
+        dst.append(acc)
+        src.append(grad)
+    for dst, src in groups.values():
+        op(dst, src)
+
+
 class StepGraphs:
     """The training step's forward and backward graphs. Created in main(); used by train_step for every
     training step, warmup and timed: forward(), then backward(), then hold_ngram_grad()."""
@@ -197,8 +209,7 @@ class StepGraphs:
         for p, grad, acc in cs.adam_grads:
             (first if p.grad is None else accumulate).append((acc, grad))
             p.grad = acc
-        if first:
-            torch._foreach_copy_([acc for acc, _ in first], [grad for _, grad in first])
+        _foreach_by_dtype(torch._foreach_copy_, first)
         opt = self.optimizer
         lm, emb = opt._lm_head_param, opt._embed_param
         if do_adam and not opt.split_embed and lm is not None and emb is not None:
@@ -208,8 +219,7 @@ class StepGraphs:
                 assert opt.pending_tied_fold is None, "a tied-gradient fold was left pending by the previous step"
                 opt.pending_tied_fold = (emb_acc, pair[id(emb_acc)][1], lm_acc, pair[id(lm_acc)][1])
                 accumulate = [(acc, grad) for acc, grad in accumulate if acc is not lm_acc and acc is not emb_acc]
-        if accumulate:
-            torch._foreach_add_([acc for acc, _ in accumulate], [grad for _, grad in accumulate])
+        _foreach_by_dtype(torch._foreach_add_, accumulate)
         return cs.ngram_grad
 
     def hold_ngram_grad(self, ngram_grad: Tensor, pending: int, event_this_step: bool) -> Tensor:

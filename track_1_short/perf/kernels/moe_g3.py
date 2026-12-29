@@ -145,21 +145,18 @@ if _HAVE_GLUON:
 
     @_gluon.jit
     def _g3_fwd_half(ah, inv_ps, row_stage, t_stage, W: _gl.constexpr):
-        # ah: [64, W] fp32, already scaled by the dequant factor.  The same chain as the Triton kernel (bf16 -> relu -> square
-        # -> scale -> min -> fp8), done in groups of 4 elements in PTX: packed cvt.rn.bf16x2, relu and the amax max in bf16x2
-        # (exact: same values, order irrelevant), fp8 through cvt e4m3x2 on column pairs (row output) and token pairs
-        # (transposed output).  Returns the packed (bf16x2) max of relu(c) per row group, [4, 8]: amax = (max relu)^2, exact
-        # because squaring is monotonic.
+        # ah: [64, W] after dequantization. Round to bf16 with ReLU before squaring,
+        # just as in the reference. For finite inputs and positive finite scales the
+        # saturating E4M3 conversion already clamps values above 448.
+        # Convert both column pairs (row output) and token pairs (transpose). The
+        # packed bf16 max gives amax because squaring is monotone after ReLU.
         x00, x01, x10, x11 = _g3_quad_split(ah, W)
         r0, r1, t0, t1, mm = _gl.inline_asm_elementwise(
             """{
-            .reg .b32 pa, pb, z, fa, fb, fc, fd;
+            .reg .b32 pa, pb, fa, fb, fc, fd;
             .reg .b16 b0, b1, b2, b3;
-            cvt.rn.bf16x2.f32 pa, $6, $5;
-            cvt.rn.bf16x2.f32 pb, $8, $7;
-            mov.b32 z, 0;
-            max.bf16x2 pa, pa, z;
-            max.bf16x2 pb, pb, z;
+            cvt.rn.relu.bf16x2.f32 pa, $6, $5;
+            cvt.rn.relu.bf16x2.f32 pb, $8, $7;
             max.bf16x2 $4, pa, pb;
             shl.b32 fa, pa, 16;
             and.b32 fb, pa, 0xffff0000;
@@ -173,10 +170,6 @@ if _HAVE_GLUON:
             mul.f32 fb, fb, $9;
             mul.f32 fc, fc, $9;
             mul.f32 fd, fd, $9;
-            min.f32 fa, fa, 0f43E00000;
-            min.f32 fb, fb, 0f43E00000;
-            min.f32 fc, fc, 0f43E00000;
-            min.f32 fd, fd, 0f43E00000;
             cvt.rn.satfinite.e4m3x2.f32 b0, fb, fa;
             cvt.rn.satfinite.e4m3x2.f32 b1, fd, fc;
             cvt.rn.satfinite.e4m3x2.f32 b2, fc, fa;
