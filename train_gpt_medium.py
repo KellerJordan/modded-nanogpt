@@ -36,7 +36,10 @@ from selective_fp8_mlp import selective_fp8_down
 from shape_aware_fp8_mlp import fused_fp8_mlp, fp8_qkv_forward
 
 
+from shifted_rope import HeadTransform
+
 # Embed every additional project module in the run log.
+code += "\n# === shifted_rope.py ===\n" + Path(__file__).with_name("shifted_rope.py").read_text()
 code += "\n# === selective_fp8_mlp.py ===\n" + Path(__file__).with_name("selective_fp8_mlp.py").read_text()
 code += "\n# === shape_aware_fp8_mlp.py ===\n" + Path(__file__).with_name("shape_aware_fp8_mlp.py").read_text()
 
@@ -1154,15 +1157,18 @@ class CausalSelfAttention(nn.Module):
             qkv = fp8_qkv_forward(x, qkv_weight)
         else:
             qkv = F.linear(x, qkv_weight)
-        q, k, v = qkv.view(B, T, 3 * self.num_heads, self.head_dim).chunk(3, dim=-2)
+        if self.training:
+            q, k, v = HeadTransform.apply(qkv, cos, sin, key_offset)
+        else:
+            q, k, v = qkv.view(B, T, 3 * self.num_heads, self.head_dim).chunk(3, dim=-2)
+            q, k = norm(q), norm(k) # QK norm @Grad62304977
+            q, k = rotary(q, cos, sin), rotary(k, cos, sin)
+            if key_offset:
+                # shift keys forward for the stationary head dims. Enables 1-layer induction.
+                k[:, 1:, :, self.head_dim // 4:self.head_dim // 2] = k[:, :-1, :, self.head_dim // 4:self.head_dim // 2].clone()
+                k[:, 1:, :, 3 * self.head_dim // 4:] = k[:, :-1, :, 3 * self.head_dim // 4:].clone()
         if is_mudd:
             v = v + v_mudd
-        q, k = norm(q), norm(k) # QK norm @Grad62304977
-        q, k = rotary(q, cos, sin), rotary(k, cos, sin)
-        if key_offset:
-            # shift keys forward for the stationary head dims. Enables 1-layer induction.
-            k[:, 1:, :, self.head_dim // 4:self.head_dim // 2] = k[:, :-1, :, self.head_dim // 4:self.head_dim // 2].clone()
-            k[:, 1:, :, 3 * self.head_dim // 4:] = k[:, :-1, :, 3 * self.head_dim // 4:].clone()
         if ve is not None and ve_gate_w is not None:
             if attn_args.precomputed_ve_gate is not None:
                 ve_gate_out = attn_args.precomputed_ve_gate + 2.0
@@ -1173,7 +1179,13 @@ class CausalSelfAttention(nn.Module):
         max_len = args.train_max_seq_len if self.training else (args.val_batch_size // (grad_accum_steps * world_size))
 
         # use flash_attn over flex_attn @varunneal. flash_attn_varlen suggested by @YouJiacheng
-        y = flash_attn_interface.flash_attn_varlen_func(q[0], k[0], v[0], cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
+        # Singleton views at the FA3 boundary, adapted from Track 1 #396 and #387.
+        # select(0, 0) can materialize a full gradient via select_backward.
+        if self.training:
+            q, k, v = q.squeeze(0), k.squeeze(0), v.squeeze(0)
+        else:
+            q, k, v = q[0], k[0], v[0]
+        y = flash_attn_interface.flash_attn_varlen_func(q, k, v, cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
                                                         max_seqlen_q=max_len, max_seqlen_k=max_len,
                                                         causal=True, softmax_scale=attn_scale, window_size=(bm_size, 0))
         y = y.view(B, T, self.num_heads, self.head_dim)
