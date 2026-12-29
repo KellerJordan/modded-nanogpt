@@ -149,12 +149,11 @@ def flat_backward(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n, h, d = q.shape
     dv = v.size(-1)
-    tokens = n if h == 4 else n * h // 6
-    assert d == 64 and (h, dv) in ((3, 128), (6, 64), (4, 64), (4, 128)) and q.shape == k.shape and g.shape == v.shape == y.shape
+    tokens = n // 2 if h in (2, 3) else n
+    assert d == 64 and (h, dv) in ((2, 128), (3, 128), (6, 64), (4, 64), (4, 128)) and q.shape == k.shape and g.shape == v.shape == y.shape
     assert v.shape[:2] == q.shape[:2] and l.shape == (h, n) and l.dtype == torch.float32 and l.is_contiguous()
     assert all(x.dtype == torch.bfloat16 for x in (q, k, v, g, y)) and cu.dtype == torch.int32 and cu.is_contiguous()
-    pair, p0, p1, edge, bsize = (flat_cfg_h4 if h == 4 else flat_cfg)[tokens, dv]
-    assert window == {16384: 128, 32768: 256, 49152: 384, 40960: 640}[tokens]
+    pair, p0, p1, edge, bsize = backward_config(q, v, window)
     s = saved if saved.numel() else torch.empty(2 * n, device=q.device, dtype=torch.int32)
     delta = torch.empty_like(l)
     out = tuple(torch.empty_like(x, memory_format=torch.contiguous_format) for x in (q, k, v))
@@ -184,7 +183,7 @@ def flat_backward(
             num_warps=w,
             num_stages=st,
         )
-    key = (tokens, dv, window)
+    key = (h, tokens, dv, window)
     if key not in _verified:
         assert not torch.cuda.is_current_stream_capturing()
         from track_1_short.model.attention import flash_attn_interface as fa
@@ -355,11 +354,10 @@ def online_attention(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     n, h, d = q.shape
     dv = v.size(-1)
-    tokens = n if h == 4 else n * h // 6
-    assert d == 64 and (h, dv) in ((3, 128), (6, 64), (4, 64), (4, 128)) and k.shape == q.shape and v.shape[:2] == q.shape[:2]
+    tokens = n // 2 if h in (2, 3) else n
+    assert d == 64 and (h, dv) in ((2, 128), (3, 128), (6, 64), (4, 64), (4, 128)) and k.shape == q.shape and v.shape[:2] == q.shape[:2]
     assert all(t.dtype == torch.bfloat16 for t in (q, k, v)) and cu.dtype == torch.int32 and cu.is_contiguous()
-    assert (fw, bw) == {16384: (128, 128), 32768: (384, 256), 49152: (640, 384), 40960: (640, 640)}[tokens]
-    kind, (m, b, w, st, order, prune, rev), bs = (fw_cfg_h4 if h == 4 else fw_cfg)[tokens, dv]
+    kind, (m, b, w, st, order, prune, rev), bs = forward_config(q, v, fw, bw)
     assert n % m == 0 and m % b == 0 and fw % b == 0
     s = torch.empty(2 * n, device=q.device, dtype=torch.int32)
     y = torch.empty_like(v, memory_format=torch.contiguous_format)
@@ -388,7 +386,7 @@ def online_attention(
         num_warps=w,
         num_stages=st,
     )
-    key = tokens, dv
+    key = h, tokens, dv, fw, bw
     if key not in _fw_verified:
         assert not torch.cuda.is_current_stream_capturing()
         from track_1_short.model.attention import flash_attn_interface as fa
@@ -479,3 +477,37 @@ fw_cfg_h4 = {
     (40960, 64):  ["p76", [64, 64, 4, 3, 1, 1, 0], 1024],
     (49152, 64):  ["p76", [64, 64, 4, 3, 1, 1, 0], 1024],
 }
+
+
+# Select tiles by actual tensor shape and windows. Paired heads interleave two
+# rows per token. Forward and backward can fall back to FA3 independently.
+_windows = {16384: (128, 128), 32768: (384, 256), 49152: (640, 384), 40960: (640, 640)}
+_paired_bwd = (((64, 32, 4, 3, 0), (64, 64, 4, 3, 1)), 1, 1, 1, 1024)
+
+
+def forward_config(q, v, fw, bw):
+    n, h, d = q.shape
+    dv = v.size(-1)
+    if d != 64:
+        return None
+    if h == 2 and dv == 128 and n in (32768, 65536, 98304) and fw == bw == 128:
+        return fw_cfg_h4[32768, 128]
+    if h == 4 and dv == 64 and bw == 256 and (n, fw) in ((32768, 256), (49152, 384)):
+        return fw_cfg_h4[n, dv]
+    tokens = n // 2 if h == 3 else n
+    if h in (3, 4, 6) and (fw, bw) == _windows.get(tokens):
+        return (fw_cfg_h4 if h == 4 else fw_cfg).get((tokens, dv))
+
+
+def backward_config(q, v, bw):
+    n, h, d = q.shape
+    dv = v.size(-1)
+    if d != 64:
+        return None
+    if h == 2 and dv == 128 and n in (32768, 65536, 98304) and bw == 128:
+        return _paired_bwd
+    if h == 4 and dv == 64 and n == 49152 and bw == 256:
+        return flat_cfg[32768, 64]
+    tokens = n // 2 if h == 3 else n
+    if h in (3, 4, 6) and tokens in _windows and bw == _windows[tokens][1]:
+        return (flat_cfg_h4 if h == 4 else flat_cfg).get((tokens, dv))

@@ -70,9 +70,7 @@ class FlashAttnVarlenTruncBwd(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, cu_seqlens, max_seqlen, softmax_scale, window, window_bwd):
-        _tok = q.size(0) if q.size(1) == 4 else q.size(0)*q.size(1)//6
-        _fw_tbl = flat_vjp.fw_cfg_h4 if q.size(1) == 4 else flat_vjp.fw_cfg
-        if q.size(1) in (3, 6, 4) and (_tok, v.size(-1)) in _fw_tbl and (window, window_bwd) == {16384: (128, 128), 32768: (384, 256), 49152: (640, 384), 40960: (640, 640)}.get(_tok):
+        if flat_vjp.forward_config(q, v, window, window_bwd) is not None:
             out,softmax_lse,bounds=flat_vjp.online_attention(q,k,v,cu_seqlens,max_seqlen,softmax_scale,window,window_bwd)
         else:
             bounds=cu_seqlens[:0]
@@ -107,9 +105,7 @@ class FlashAttnVarlenTruncBwd(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout):
         q, k, v, out, softmax_lse, cu_seqlens, bounds = ctx.saved_tensors
-        _tok = q.size(0) if q.size(1) == 4 else q.size(0)*q.size(1)//6
-        _bw_tbl = flat_vjp.flat_cfg_h4 if q.size(1) == 4 else flat_vjp.flat_cfg
-        if q.size(-1)==64 and q.size(1) in (3, 6, 4) and (_tok, v.size(-1)) in _bw_tbl and ctx.window_bwd == {16384: 128, 32768: 256, 49152: 384, 40960: 640}.get(_tok):
+        if flat_vjp.backward_config(q, v, ctx.window_bwd) is not None:
             from track_1_short.model.flat_vjp import flat_backward
             dq,dk,dv=flat_backward(dout,q,k,v,out,softmax_lse,cu_seqlens,ctx.max_seqlen,ctx.softmax_scale,ctx.window_bwd,bounds)
             return dq,dk,dv,None,None,None,None,None
