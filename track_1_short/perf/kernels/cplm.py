@@ -376,7 +376,7 @@ def copy_sink_probs(q, k, k_sink, input_seq, target_seq, seqlens, L):
     q, k [N, d] copy queries/keys (RMS-normed); k_sink [d]; input_seq/target_seq [N]; seqlens = cu_seqlens
     ([0, doc ends..., padded with N]). Query i attends to the strictly-past positions j of its own document inside the
     band (key blocks b-1 and b of L tokens for a query in block b) plus the learned sink. Returns
-    p_copy [N] = sum_j attn[i, j] * [input_seq[j] == target_seq[i]] and a_sink [N]."""
+    p_copy [N] = sum_j attn[i, j] * [input_seq[j] == target_seq[i]], a_sink [N] and the document start for each row."""
     N, d = q.shape
     dev = input_seq.device
     cu = seqlens.long().clamp(max=N)
@@ -387,7 +387,7 @@ def copy_sink_probs(q, k, k_sink, input_seq, target_seq, seqlens, L):
     tok = input_seq.to(torch.int32).view(1, N).contiguous()
     tgt = target_seq.to(torch.int32).view(1, N).contiguous()
     P, A, _ = torch.ops.nanogpt.cplm_copy_fwd(q, k, s0, doc, tok, tgt, dstart, dend, L, N)
-    return P[0], A
+    return P[0], A, dstart
 
 
 # ---------------------------------------------------------------------------------------------
@@ -872,7 +872,7 @@ class FusedCPLMCrossEntropy(torch.autograd.Function):
     def backward(ctx, grad_output):
         x_f8, w_f8_row, grad_input, d_pc, d_as, copy_col, targets, prefix_targets, pw_c = ctx.saved_tensors
         if grad_input.shape[0] >= sampled_head.MIN_ROWS:
-            # Stage 3 Taper full-vocab sampled dW (positive part 1 row in GROUP, negative part & <copy> exact; dX exact).
+            # Full-vocabulary sampled dW (positive part 1 row in GROUP, negative part & <copy> exact; dX exact).
             grad_x, grad_w = sampled_head.ce_backward(
                 grad_input, w_f8_row, x_f8, *ctx.scales, ctx.n_predict, copy_col, targets, prefix_targets,
                 prefix_weight=pw_c)
@@ -920,8 +920,8 @@ class SampledCPLMCrossEntropy(torch.autograd.Function):
 
 
 class StratifiedCPLMCrossEntropy(torch.autograd.Function):
-    """256-entry LUT Stratified Sampled Softmax + CPLM copy-sink mixture over 2 x 24,576 chunks at width P = 12,288,
-    with exact dense lm_head dW and fused 2-chunk densify (sampled_densify2)."""
+    """256-entry LUT Stratified Sampled Softmax + CPLM copy-sink mixture over two equal chunks at width P = 12,288,
+    with sampled positive lm_head dW per chunk and fused 2-chunk densify (sampled_densify2)."""
     @staticmethod
     def forward(ctx, x, mtp_weights, target_pos, prefix_pos, prefix_weight, lm_head_weight, tail_meta,
                 x_s, w_s, grad_s, p_copy, a_sink, *slabs):
@@ -953,7 +953,10 @@ class StratifiedCPLMCrossEntropy(torch.autograd.Function):
                 SOFTCAP_A, SOFTCAP_B, SOFTCAP_C, grad_s,
             )
             grad_inputs.append(gi)
-        ctx.save_for_backward(x_f8, d_pc_cat, d_as_cat, *grad_inputs, *slabs[1::3], *slabs[2::3])
+        # As in the ordinary sampled path, these positions stay live through backward.
+        ctx.save_for_backward(x_f8, d_pc_cat, d_as_cat, tpos_c, ppos_c, pw_c,
+                              *grad_inputs, *slabs[1::3], *slabs[2::3])
+        ctx.n_predict = mtp_c.shape[0]
         ctx.scales = (x_s, w_s, grad_s)
         ctx.chunks = chunks
         return losses
@@ -961,7 +964,7 @@ class StratifiedCPLMCrossEntropy(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         chunks = ctx.chunks
-        x_f8, d_pc_cat, d_as_cat, *saved = ctx.saved_tensors
+        x_f8, d_pc_cat, d_as_cat, tpos, ppos, pw, *saved = ctx.saved_tensors
         grad_inputs = saved[:chunks]
         rows_t = saved[chunks:2 * chunks]
         vocab_pos = saved[2 * chunks:3 * chunks]
@@ -969,7 +972,11 @@ class StratifiedCPLMCrossEntropy(torch.autograd.Function):
         grad_x, grad_ws = [], []
         for k in range(chunks):
             r = slice(k * chunk_rows, (k + 1) * chunk_rows)
-            gx_k, gw_k = _ce_backward_gemms(grad_inputs[k], rows_t[k], x_f8[r], *ctx.scales)
+            # Sample after tail weighting. Keep dX, negative corrections and this slab's copy column exact.
+            copy_col = vocab_pos[k][COPY_TOKEN_ID:COPY_TOKEN_ID + 1]
+            gx_k, gw_k = sampled_head.ce_backward(
+                grad_inputs[k], rows_t[k], x_f8[r], *ctx.scales, ctx.n_predict, copy_col,
+                tpos[r], ppos[r], prefix_weight=pw)
             grad_x.append(gx_k)
             grad_ws.append(gw_k.contiguous())
         V = vocab_pos[0].numel()
@@ -989,6 +996,33 @@ class StratifiedCPLMCrossEntropy(torch.autograd.Function):
 # ---------------------------------------------------------------------------------------------
 # The model-side loss (GPT._loss delegates here).
 
+@triton.jit
+def _continuation(X, Y, START, FREQ, WEIGHT):
+    # Back off to the longest matching suffix within this document (cf. #376).
+    # Count all tied continuations. Y is only used to look up the probability of the scored token.
+    i = tl.program_id(0)
+    start = tl.load(START + i)
+    best, count, hits = 0, 0, 0
+    for base in range(start + 1, i, 256):
+        j = base + tl.arange(0, 256)
+        match = j < i
+        length = tl.full((256,), 0, tl.int32)
+        for d in tl.static_range(16):
+            prev = tl.load(X + j - d - 1, match & (j > start + d), other=-1)
+            match = match & (prev == tl.load(X + i - d, i >= start + d, other=-2))
+            length += match.to(tl.int32)
+        depth = tl.maximum(best, tl.max(length, 0))
+        keep = (length == depth) & (depth > 0)
+        token = tl.load(X + j, keep, other=-1)
+        count = tl.where(depth > best, 0, count) + tl.sum(keep.to(tl.int32), 0)
+        hits = tl.where(depth > best, 0, hits) + tl.sum((token == tl.load(Y + i)).to(tl.int32), 0)
+        best = depth
+    tl.store(FREQ + i, hits / tl.maximum(count, 1))
+    # Fixed interpolation weight 0.5 * (best / 16) ** 2.5, including zero when there is no match.
+    k = best * (1.0 / 16)
+    tl.store(WEIGHT + i, 0.5 * k * k * tl.sqrt(k))
+
+
 def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, sampled_loss, slab_rows):
     """Per-token loss with the next-token CE replaced by the copy-sink mixture.
 
@@ -998,7 +1032,7 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
     candidate set, None = full softmax (training only: the validation always runs the full softmax).
     Training: the mixture runs inside the fused fp8 CE kernel (cplm_ce_fwd_bwd), full-vocabulary or sampled.
     Validation: the same mixture over the full-softmax softcapped logits, <copy> being one of the vocab columns, with the
-    canonical-token mask applied."""
+    canonical-token mask applied, interpolated with the document-local continuation distribution."""
     xf = x.view(-1, x.size(-1))
     bank = m.copy_qk_bank.type_as(xf)
     q, k = torch.nn.functional.linear(xf, bank.flatten(0, 1)).chunk(2, dim=-1)
@@ -1006,7 +1040,7 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
     q = (F.rms_norm(q.float(), (q.size(-1),)) * m.copy_qk_gain).type_as(xf)
     k = F.rms_norm(k.float(), (k.size(-1),)).type_as(xf)
     block = COPY_BLOCK if m.training else m.copy_eval_block
-    p_copy, a_sink = copy_sink_probs(q, k, m.copy_k_sink, input_seq, target_seq, seqlens, block)
+    p_copy, a_sink, dstart = copy_sink_probs(q, k, m.copy_k_sink, input_seq, target_seq, seqlens, block)
     if m.training:
         if isinstance(sampled_loss, ChunkedSampledLoss):
             n = target_seq.size(0)
@@ -1028,6 +1062,8 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
             m._lm_head_f8_col, m._lm_head_f8_row, m.lm_head.x_s, m.lm_head.w_s, m.lm_head.grad_s,
             p_copy, a_sink, m.copy_col_full)
     # Validation, over slab_rows-row slabs.
+    freq, weight = torch.empty_like(p_copy), torch.empty_like(p_copy)
+    _continuation[(xf.size(0),)](input_seq.contiguous(), target_seq.contiguous(), dstart, freq, weight)
     rows = xf.shape[0]
     parts = []
     shifts = torch.arange(8, dtype=torch.uint8, device=xf.device)
@@ -1047,10 +1083,12 @@ def cplm_loss(m, x, input_seq, target_seq, seqlens, mtp_weights, prefix_weight, 
         alpha = torch.exp(logits[:, COPY_TOKEN_ID] - lse)      # the <copy> slot's softmax mass
         p_t = p_lm / (1.0 - alpha).clamp_min(1e-6)             # the LM over the real vocabulary
         pc, asink = p_copy[lo:hi], a_sink[lo:hi]
-        p = p_t * (1.0 - alpha * (1.0 - asink)) + alpha * pc
+        w = weight[lo:hi]
+        copy_mass = (1.0 - w) * alpha * pc + w * freq[lo:hi]
+        p = (1.0 - w) * p_t * (1.0 - alpha * (1.0 - asink)) + copy_mass
         nll = -torch.log(p.clamp_min(1e-30))   # exact fp32 NLL: p is normalized, so only floor it (+1e-9 per class would sum to 1 + 5e-5)
         lm_nll = -torch.log(p_t + 1e-30)
         m.cplm_diag.add_(torch.stack([torch.ones_like(nll).sum(), nll.sum(), lm_nll.sum(), alpha.sum(),
-                                      asink.sum(), (alpha * pc / p.clamp_min(1e-9)).sum()]))
+                                      asink.sum(), (copy_mass / p.clamp_min(1e-9)).sum()]))
         parts.append(nll)
     return torch.cat(parts) if len(parts) > 1 else parts[0]

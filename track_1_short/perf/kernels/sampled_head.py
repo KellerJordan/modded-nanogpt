@@ -1,16 +1,16 @@
 """Sampled LM-head weight gradient (the idea of PR #371 / #382), in the backward of the sampled CPLM cross-entropy.
 
-What it replaces: the dense dW = x^T @ g GEMM of the lm_head (n_rows x 768 x P) on the sampled-softmax steps with at
+What it replaces: the dense dW = x^T @ g GEMM of the lm_head (n_rows x model_dim x P) on the sampled-softmax steps with at
 least MIN_ROWS rows. Why it is faster: the GEMM runs over n_rows / GROUP rows instead of n_rows.
 
 The logit gradient splits as g = max(g, 0) + min(g, 0). The positive part (the softmax mass, dense over all P candidate
 columns) is sampled: one row out of every GROUP, picked by a hash of a device-side counter, with weight GROUP. The
 negative part lives only on the target columns (the MTP targets and the prefix target) and is added exactly. The <copy>
 column of the CPLM mixture can carry either sign on any row, so it is left out of the sample and added exactly. The
-resulting dW is unbiased; dX stays exact (dense GEMM).
+estimator preserves dW in expectation under uniform sampling. dX uses the full GEMM.
 
-Both SampledCPLMCrossEntropy.backward and FusedCPLMCrossEntropy.backward call this whenever n_rows >= MIN_ROWS
-(including Stage 3 Taper full-vocab steps; smaller stages such as Stage 4 extension stay dense). COUNTER is a device
+Each stratified chunk also samples dW. The ordinary and full-vocabulary heads call this at n_rows >= MIN_ROWS
+including the taper and extension in this schedule. COUNTER is a device
 tensor the captured graphs bake: main() creates it once (init), and the address census
 (perf/cuda_graphs/baked_addresses.py) checks that it survives the post-warmup reset.
 """
@@ -22,7 +22,7 @@ from track_1_short.perf.kernels.sampled_cross_entropy import sampled_densify_t
 from track_1_short.perf.kernels.transpose import transpose_copy
 
 GROUP = 4             # one sampled row per GROUP rows, weight GROUP
-MIN_ROWS = 32768      # smaller backwards stay dense
+MIN_ROWS = 16384      # smaller backwards stay dense
 SAMPLE_STRIDE = 8     # the counter advances by this per call; ranks start at rank % SAMPLE_STRIDE
 SAMPLE_RANK = 0
 COUNTER = None

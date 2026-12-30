@@ -1,16 +1,15 @@
-"""Exact-first stratified candidate sets for the widest Stage-2 sampled-softmax steps (PR #403 adapted to CPLM).
+"""Exact-first stratified candidate sets for Stage 2c and the taper (PR #403 adapted to CPLM).
 
-Replaces the final third of Stage 2 (125 steps at T = 49,152, P = 24,576) with 2 chunks of 24,576 rows at
-width P = 12,288:
+Split the batch evenly into two chunks of 24,576 rows in Stage 2c or 20,480 in the taper.
+Each chunk uses 12,288 candidates:
   - Exact band [0 .. num_exact - 1] (default 6,144, rounded up to a multiple of 8): all chunk targets,
     COPY_TOKEN_ID (50257), and highest-frequency tokens seen so far via O(V) np.argpartition (weight = 1.0).
   - Tail band [num_exact .. 12,287] (6,144 uniform without replacement): one shared Horvitz-Thompson weight
     tail_w = (V - num_exact) / num_tail (7.1875 at num_exact = 6,144).
 
 Because exact and tail classes occupy contiguous 8-aligned column ranges, the 256-entry FP8 LUT CUDA CE kernel
-reads only two scalar floats per chunk (num_exact, tail_w) instead of a per-column col_logw array. Because
-CHUNK_ROWS = 24,576 < sampled_head.MIN_ROWS (32,768), lm_head backward stays on exact dense FP8 GEMMs across
-all 49,152 tokens while halving Stage-2c logit GEMM width (24,576 -> 12,288).
+reads only two scalar floats per chunk (num_exact, tail_w) instead of a per-column col_logw array.
+Each chunk uses a dense dX and samples the positive part of dW after applying the tail weights.
 """
 import numpy as np
 
@@ -25,7 +24,7 @@ TAIL_SEED = 20011
 
 
 def stratified_counts(record_counts: list[int]) -> list[int]:
-    """Candidate width per step, replacing Stage-2c's P = 24,576 with stratified WIDTH = 12,288."""
+    """Candidate width per step, replacing P = 24,576 with stratified WIDTH = 12,288."""
     assert WIDTH not in record_counts, f"{WIDTH} is already a record candidate count"
     return [WIDTH if count in REPLACED_COUNTS else count for count in record_counts]
 
@@ -61,15 +60,16 @@ class StratifiedBuilder:
         """Return (candidates, target_pos, prefix_pos, tail_meta) for one microbatch; views into scratch."""
         V, mark, pos = self.vocab_size, self.mark, self.pos
         T = targets.shape[0]
-        assert T % CHUNK_ROWS == 0, f"{T} rows is not a whole number of {CHUNK_ROWS}-row chunks"
-        chunks = T // CHUNK_ROWS
+        chunks = len(self.tail_meta)
+        assert T % chunks == 0
+        rows_per_chunk = T // chunks
         # Top WIDTH tokens by frequency contain at least (WIDTH - num_targets) >= (num_exact - num_targets)
         # unmarked tokens, so O(V) argpartition + O(WIDTH log WIDTH) sort matches full argsort exactly.
         neg_counts = -self.counts
         pool = np.argpartition(neg_counts, WIDTH)[:WIDTH]
         order = pool[np.argsort(neg_counts[pool], kind="stable")]
         for k in range(chunks):
-            rows = slice(k * CHUNK_ROWS, (k + 1) * CHUNK_ROWS)
+            rows = slice(k * rows_per_chunk, (k + 1) * rows_per_chunk)
             chunk_targets = targets[rows]
             mark.fill(False)
             mark[chunk_targets] = True

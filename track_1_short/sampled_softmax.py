@@ -1,6 +1,6 @@
 """Sampled softmax for the training loss: early steps normalize over a shared candidate set, not the vocabulary.
 
-What: through the batch-24 stage (stage 2), each rank's training CE is a softmax over
+What: through the batch taper (stage 3), each rank's training CE is a softmax over
 P candidate classes instead of all 50304. The candidate set C is shared by every token of the rank's
 microbatch ("shared negatives"): every class that is a target somewhere in the microbatch, plus enough
 negatives to reach P, taken from a fixed stride permutation of the vocabulary. The kernel sees C as a
@@ -19,10 +19,10 @@ The negatives are the next window of k * NEGATIVE_STRIDE mod V (a permutation, s
 coprime to V), each rank starting at its own offset, so across steps every class is visited uniformly
 and no draw needs an RNG. The gradient for lm_head is dense over the vocabulary with zeros outside C.
 
-Schedule (record #360's, per TRAINING_STAGES index): P = 10240 through stages 0 and 1, then stage 2
-ramps 14336 -> 14336 -> 24576 in equal thirds; the batch taper (stage 3) and the extension run the full
-softmax. For the default 981 + 52 + 20 steps: P = 10240 on steps 0-594, 14336 on 595-847, 24576 on
-848-973, and the full softmax from step 974 on.
+Use 6,144 candidates in Stage 0 and 10,240 in Stage 1. The full 8-rank
+training stream needs at most 5,189 and 7,983 distinct targets including
+the copy class, respectively. Keep the two Stage 2c slabs through the taper
+and return to the full vocabulary for the untied extension.
 
 Requires exactly one microbatch per step: see the race contract in perf/sampled_softmax_overlap.py.
 
@@ -50,12 +50,12 @@ from track_1_short.stratified_softmax import (
 # Candidate counts per stage index (TRAINING_STAGES order). A stage with several counts splits its steps
 # into equal parts, one count each. Stages not listed run the full softmax. Every count must be a
 # multiple of the CE kernel's vector width (256 threads * 8) and cover the microbatch's distinct targets
-# (~11k at batch 24). Stage 2 ramps rather than steps: "the count has to reach full-softmax resolution
-# before the batch taper" (record #360).
+# plus the copy token. The 24,576 entries select the same two stratified slabs.
 CANDIDATES_BY_STAGE = {
-    0: (10240,),
+    0: (6144,),
     1: (10240,),
     2: (14336, 14336, 24576),
+    3: (24576,),
 }
 ALL_CANDIDATE_COUNTS = tuple(sorted({p for counts in CANDIDATES_BY_STAGE.values() for p in counts}))
 # Coprime with the vocabulary, so k * stride mod V is a permutation (record #360).
@@ -117,7 +117,7 @@ class SampledLoss:
 
 @dataclass(slots=True)
 class ChunkedSampledLoss:
-    """Chunked exact-first stratified candidate sets (2 x 24,576 rows at width P = 12,288)."""
+    """Chunked exact-first stratified candidate sets (two equal chunks at P = 12,288)."""
     slabs: tuple[Tensor, ...]  # (rows_0, rows_t_0, vocab_pos_0, rows_1, ...)
     target_pos: Tensor         # (T_max,) int64
     prefix_pos: Tensor         # (T_max,) int64
