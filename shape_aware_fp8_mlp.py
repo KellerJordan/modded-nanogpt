@@ -91,8 +91,9 @@ def _backward_op(dy: Tensor, x: Tensor, z: Tensor,
     gq = torch.empty_like(dy, dtype=torch.float8_e4m3fn)
     gs = torch.empty((rows, 1), device=dy.device, dtype=torch.float32)
     _row_quantize[(rows,)](dy, gq, gs, dim, triton.next_power_of_2(dim), num_warps=4)
+    # Use fast FP8 accumulation for both MLP activation gradients. Weight gradients stay BF16.
     dh = torch._scaled_mm(gq, w2q.T, scale_a=gs, scale_b=_column_scale(s2, hidden),
-                          out_dtype=torch.bfloat16, use_fast_accum=False)
+                          out_dtype=torch.bfloat16, use_fast_accum=True)
     h = torch.empty_like(z)
     dz = torch.empty_like(z)
     dzq = torch.empty_like(z, dtype=torch.float8_e4m3fn)
@@ -100,7 +101,7 @@ def _backward_op(dy: Tensor, x: Tensor, z: Tensor,
     _relu_backward_quantize[(rows,)](dh, z, h, dz, dzq, dzs, hidden,
                                       triton.next_power_of_2(hidden), num_warps=4)
     dx = torch._scaled_mm(dzq, w1qt.T, scale_a=dzs, scale_b=_column_scale(s1, dim),
-                          out_dtype=torch.bfloat16, use_fast_accum=False)
+                          out_dtype=torch.bfloat16, use_fast_accum=True)
     dw1 = dz.T @ x
     dw2 = h.T @ dy
     return dx, dw1, dw2
