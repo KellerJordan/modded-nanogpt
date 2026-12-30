@@ -1719,6 +1719,13 @@ def distributed_data_generator(filename_pattern: str, num_tokens: int, max_seq_l
         _cum_lengths = _cum_lengths.to(dtype=torch.int32)
         _bigram_inputs = get_bigram_hash(_inputs)
 
+        if align_to_bos:
+            # FA3 backward launches work per slot. Drop only unused terminal offsets.
+            # Budget one slot per 512 tokens plus slack. Keep the original shape on overflow.
+            slots = 32 + num_tokens_local // 512
+            if len(cum_lengths) < slots:
+                _cum_lengths = _cum_lengths[:slots]
+
         new_params = yield (
             _inputs.to(device="cuda", non_blocking=True),
             _targets.to(device="cuda", non_blocking=True),
