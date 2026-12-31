@@ -49,6 +49,28 @@ def _row_scatter_add_kernel(src, token_ids, out, V: tl.constexpr, D: tl.constexp
         tl.atomic_add(out + (dst_base + k * SEG + o), value, sem="relaxed")
 
 
+@triton.jit
+def _row_scatter_add_4plane_2d_kernel(
+    src0, src1, src2, src3, token_ids, out,
+    V: tl.constexpr, D: tl.constexpr, SEG: tl.constexpr, NSEG: tl.constexpr,
+):
+    """2D grid (T, 4): single launch across all 4 value-embedding planes without extra register pressure."""
+    pid = tl.program_id(0)
+    plane = tl.program_id(1)
+    token = tl.load(token_ids + pid, eviction_policy="evict_last")
+    tl.device_assert((0 <= token) & (token < V), "token id out of range")
+    o = tl.arange(0, SEG)
+    src_base = pid * D
+    dst_base = (plane * V + token) * D
+    src_ptr = tl.where(
+        plane == 0, src0,
+        tl.where(plane == 1, src1, tl.where(plane == 2, src2, src3)),
+    )
+    for k in tl.static_range(NSEG):
+        value = tl.load(src_ptr + (src_base + k * SEG + o), eviction_policy="evict_first").to(tl.float32)
+        tl.atomic_add(out + (dst_base + k * SEG + o), value, sem="relaxed")
+
+
 @torch.library.custom_op("nanogpt::value_embed_grad_accumulate", mutates_args={"grad_accum"})
 def value_embed_grad_accumulate(token_ids: torch.Tensor, plane_grads: list[torch.Tensor],
                                 grad_accum: torch.Tensor) -> None:
@@ -59,6 +81,16 @@ def value_embed_grad_accumulate(token_ids: torch.Tensor, plane_grads: list[torch
     assert token_ids.dtype == torch.int32 and token_ids.is_contiguous()
     assert d % SEGMENT == 0 and grad_accum.numel() < 2 ** 31
     if t == 0:
+        return
+    if num_planes == 4:
+        g0, g1, g2, g3 = (g.contiguous() for g in plane_grads)
+        for g in (g0, g1, g2, g3):
+            assert g.shape == (t, d) and g.dtype == torch.bfloat16
+        _row_scatter_add_4plane_2d_kernel[(t, 4)](
+            g0, g1, g2, g3, token_ids, grad_accum,
+            V=vocab, D=d, SEG=SEGMENT, NSEG=d // SEGMENT,
+            num_warps=NUM_WARPS, num_stages=1,
+        )
         return
     for p, grad in enumerate(plane_grads):
         assert grad.shape == (t, d) and grad.dtype == torch.bfloat16
