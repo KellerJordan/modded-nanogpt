@@ -26,7 +26,7 @@ import torch
 import torch.distributed as dist
 
 from track_1_short.exact_levers import TAIL_OPT
-from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START
+from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START, NGRAM_ADAM_PERIOD8_START
 from track_1_short.perf.kernels.lerp import lerp_upcast_
 
 TAIL_EMA_WINDOW = 298
@@ -37,9 +37,10 @@ TAIL_AVG_PERIOD = 4
 TAIL_AVG_RATE = 4.0 / 53.0  # record #360's tuned lerp rate per tick (it is not derived from the window)
 
 VALUE_EMBED_AVG_WINDOW = 250
-# value_embeds updates every 4th step throughout the window (TailAverages asserts it), so this is the
-# tail-avg rate at the same tick spacing (record #360).
+# value_embeds updates every 4th step before NGRAM_ADAM_PERIOD8_START and every 8th step after;
+# compound TAIL_AVG_RATE over two period-4 intervals to preserve the exact continuous-time EMA rate.
 VALUE_EMBED_AVG_RATE = TAIL_AVG_RATE
+VALUE_EMBED_AVG_RATE_PERIOD8 = 1.0 - (1.0 - TAIL_AVG_RATE) ** 2
 
 BANK_BLEND_WINDOW = 298
 BANK_BLEND_PERIOD = 4  # ticks every 4th step (record #360)
@@ -100,7 +101,7 @@ class TailAverages:
                             {"qk_bank": BANK_BLEND, "vo_bank": BANK_BLEND - RICHARDSON_W,
                              "mlp_bank": BANK_BLEND - RICHARDSON_W, "moe_bank": BANK_BLEND - RICHARDSON_W}),
             TailAccumulator("value-embed-avg", ("value_embeds",), VALUE_EMBED_AVG_WINDOW,
-                            lambda s, n: VALUE_EMBED_AVG_RATE if value_embed_updates(s) else None,
+                            lambda s, n: (VALUE_EMBED_AVG_RATE_PERIOD8 if s >= NGRAM_ADAM_PERIOD8_START else VALUE_EMBED_AVG_RATE) if value_embed_updates(s) else None,
                             {"value_embeds": None}),
         ]
         # Allocate every buffer now: allocating on the first tick would land on the clock.

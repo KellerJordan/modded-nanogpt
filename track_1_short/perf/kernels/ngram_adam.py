@@ -100,19 +100,26 @@ def _merge_adam_kernel(P, V, LAST_EVENT, BETA2_HISTORY, OWN, RECV, SORTED_ROWS, 
         tl.store(LAST_EVENT + row, (hits << 16) | event)
 
 
-@triton.jit(do_not_specialize=["event"])
-def _replay_rows_kernel(V, LAST_EVENT, BETA2_HISTORY, ROWS, event):
-    """One program per row (rows must not repeat): replay the row's second moment up to `event`."""
-    pid = tl.program_id(0)
-    row = tl.load(ROWS + pid)
-    meta = tl.load(LAST_EVENT + row)
+@triton.jit(do_not_specialize=["event", "n"])
+def _replay_rows_kernel(V, LAST_EVENT, BETA2_HISTORY, ROWS, n, event, BLOCK: tl.constexpr):
+    """Vectorized row replay (BLOCK rows per program, bitwise identical to per-row sequential replay)."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    row = tl.load(ROWS + offs, mask=m, other=0)
+    meta = tl.load(LAST_EVENT + row, mask=m, other=0)
     last = meta & 0xFFFF
-    v = tl.load(V + row.to(tl.int64))
+    trained = (meta >> 16) != 0
+    v = tl.load(V + row.to(tl.int64), mask=m, other=0.0)
     # Prefetch can stamp an untrained row, so test the hit count, not the timestamp.
-    for i in range(tl.where((meta >> 16) == 0, 0, event - last)):
-        v = v * tl.load(BETA2_HISTORY + (last + 1 + i))
-    tl.store(V + row.to(tl.int64), v)
-    tl.store(LAST_EVENT + row, (meta & -65536) | event)
+    cur = tl.where(m & trained, last, event)
+    while tl.max((cur < event).to(tl.int32), axis=0) > 0:
+        active = cur < event
+        cur_next = cur + 1
+        b2 = tl.load(BETA2_HISTORY + cur_next, mask=active, other=1.0)
+        v = tl.where(active, v * b2, v)
+        cur = tl.where(active, cur_next, cur)
+    tl.store(V + row.to(tl.int64), v, mask=m)
+    tl.store(LAST_EVENT + row, (meta & -65536) | event, mask=m)
 
 
 def merge_adam_rows_(shard: torch.Tensor, exp_avg_sq: torch.Tensor, last_event: torch.Tensor,
@@ -148,8 +155,12 @@ def bring_rows_current(shard: torch.Tensor, exp_avg_sq: torch.Tensor, last_event
     """Replay the second moment of `rows` (no repeats) up to event `event`. The weights need nothing."""
     _check_state(shard, exp_avg_sq, last_event, beta2_history, event)
     assert rows.dtype == torch.int32 and rows.is_contiguous()
-    if rows.numel():
-        _replay_rows_kernel[(rows.numel(),)](exp_avg_sq, last_event, beta2_history, rows, event, num_warps=1)
+    n = rows.numel()
+    if n:
+        block = 256
+        _replay_rows_kernel[(triton.cdiv(n, block),)](
+            exp_avg_sq, last_event, beta2_history, rows, n, event, BLOCK=block, num_warps=4,
+        )
 
 
 def _check_state(shard, exp_avg_sq, last_event, beta2_history, event):

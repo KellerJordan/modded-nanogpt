@@ -56,6 +56,7 @@ from track_1_short.ngram_table import MAX_CYCLE_STEPS, NGRAM_DIM, NgramTable
 from track_1_short.optim.anvil import AnvilAndAdam
 from track_1_short.perf.cuda_graphs.capture_plan import StepGraphKey
 from track_1_short.perf.cuda_graphs.capture_support import WARM_ITERATIONS
+from track_1_short.perf.kernels.copy_inputs import StaticInputCopier
 from track_1_short.perf.kernels import sampled_head
 from track_1_short.perf.value_embed_pull import ValueEmbedPull
 
@@ -87,6 +88,7 @@ def step_inputs(batch: Batch, ngram_slots: Tensor, cfg: ForwardScheduleConfig):
 class CapturedStep:
     key: StepGraphKey
     static: StaticInputs
+    copier: StaticInputCopier
     cfg: ForwardScheduleConfig          # the key's config, reading static.mtp_weights / prefix_weight
     ngram_sink: Tensor                  # the zeros leaf the forward adds to the n-gram rows
     attn_scales: tuple[float, ...]      # YaRN attention scales the compiled forward baked
@@ -183,8 +185,7 @@ class StepGraphs:
         assert self._attn_scales() == cs.attn_scales, f"step {step}: YaRN attention scale moved"
         # The candidate buffers of one P are allocated once, so the same object means the same addresses.
         assert cfg.sampled_loss is cs.cfg.sampled_loss
-        for dst, src in zip(cs.static.buffers(), step_inputs(batch, ngram_slots, cfg)):
-            dst.copy_(src)
+        cs.copier.copy(step_inputs(batch, ngram_slots, cfg))
         cs.forward.replay()
         if not fresh and key in self.unchecked:
             # Not on the capture visit: the buffers would still hold the batch the capture recorded with.
@@ -238,7 +239,7 @@ class StepGraphs:
     def _capture(self, key: StepGraphKey, batch: Batch, ngram_slots: Tensor, cfg: ForwardScheduleConfig) -> CapturedStep:
         static = StaticInputs(*(t.clone() for t in step_inputs(batch, ngram_slots, cfg)))
         cs = CapturedStep(
-            key=key, static=static,
+            key=key, static=static, copier=StaticInputCopier(static.buffers()),
             cfg=dataclasses.replace(cfg, mtp_weights=static.mtp_weights, prefix_weight=static.prefix_weight),
             ngram_sink=self.ngram_table.grad_sink(key.tokens), attn_scales=self._attn_scales(),
             forward=torch.cuda.CUDAGraph(), backward=torch.cuda.CUDAGraph(), loss=None,

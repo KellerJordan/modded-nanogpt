@@ -163,7 +163,7 @@ class GPT(MoEMixin, nn.Module):
     """Training runs every projection in fp8 (the attention QKV, the MLP and the MoE experts, the lm_head loss);
     validation runs the bf16 path under no_grad."""
     def __init__(self, vocab_size: int, num_layers: int, num_heads: int, head_dim: int, model_dim: int, max_seq_len: int,
-                 *, ngram_dim: int, world_size: int, rank: int, device: torch.device):
+                 *, ngram_dim: int, world_size: int, rank: int, device: torch.device, ngram_cache_rows: int | None = None):
         super().__init__()
         assert num_layers == NUM_LAYERS
         self.world_size = world_size
@@ -184,7 +184,8 @@ class GPT(MoEMixin, nn.Module):
         # The n-gram table rows the current update cycle (or eval batch) reads, pulled from their owning
         # ranks (see track_1_short/ngram_table.py). Sized for the largest forward, two rows per token,
         # which also holds a training cycle (NgramTable asserts it).
-        self.register_buffer("ngram_cache", torch.zeros(2 * max_seq_len, ngram_dim, dtype=torch.bfloat16, device=device),
+        cache_rows = max(2 * max_seq_len, ngram_cache_rows or 0)
+        self.register_buffer("ngram_cache", torch.zeros(cache_rows, ngram_dim, dtype=torch.bfloat16, device=device),
                              persistent=False)
 
         # Canonical token mask for the validation softmax, one bit per (prev, cur) pair.

@@ -81,21 +81,26 @@ TRIGRAM_SIGN_MULS = (58699, 39779, 26801)   # x[t], x[t-1], x[t-2]
 NGRAM_LR_MUL = 70.0
 NGRAM_WD_MUL = 5.0
 NGRAM_ADAM_BETA2 = 0.95
-# From this step the table updates every 4th step instead of every 2nd (record #360). One event then
-# stands for two: beta2 is squared, so the second moment decays at the same rate per step, and the
-# weight-decay multiplier doubles.
-NGRAM_ADAM_PERIOD4_START = 336
+# Multi-rate sparse cadence (period 2 -> 4 -> 8): at period 4, beta2 is squared and wd_mul doubles;
+# at period 8, beta2 is raised to the 4th power, base_decay doubles again (continuous-time WD invariant
+# since ngram_step_schedule divides out (rate / NGRAM_LR_MUL)^2), and rate scales by sqrt(2) (SDE
+# variance-matched step size for doubled cycle batch).
+NGRAM_ADAM_PERIOD4_START = 64
+NGRAM_ADAM_PERIOD8_START = 884
 NGRAM_WD_MUL_PERIOD4 = 10.0
+NGRAM_WD_MUL_PERIOD8 = 20.0
+NGRAM_LR_SCALE_PERIOD8 = 2.0 ** 0.5
 # The longest cycle, in steps: the cache holds one cycle's rows (two per token per step).
-MAX_CYCLE_STEPS = 4
+MAX_CYCLE_STEPS = 8
 # A cycle's gradient is summed per cache slot in fp16 and travels between ranks as it is; the owner rounds
 # every addend to bf16 (the table's dtype) and sums per row in bf16 (record #360's precisions).
 GRAD_ACCUM_DTYPE = torch.float16
 
 assert NGRAM_VOCAB_SIZE % 2 == 0 and NGRAM_VOCAB_SIZE < 2 ** 31
 assert NGRAM_SIGN_POOL_ROWS & (NGRAM_SIGN_POOL_ROWS - 1) == 0
-# The last period-2 event (an odd step) is then followed by a whole period-4 cycle.
-assert NGRAM_ADAM_PERIOD4_START % 4 == 0
+# Period transitions align with whole cycles (period 2 -> 4 -> 8).
+assert NGRAM_ADAM_PERIOD4_START % 4 == 0 and NGRAM_ADAM_PERIOD8_START % 4 == 0
+assert NGRAM_ADAM_PERIOD8_START >= NGRAM_ADAM_PERIOD4_START
 
 
 # -----------------------------------------------------------------------------
@@ -150,7 +155,9 @@ def sorted_unique_rows(row_id_arrays: list[np.ndarray]) -> np.ndarray:
 # Update cadence
 
 def is_update_step(step: int) -> bool:
-    """Every odd step (with the other Adam params) until NGRAM_ADAM_PERIOD4_START, then steps = 3 mod 4."""
+    """Multi-rate sparse cadence: period 2 -> 4 -> 8 (aligned to preserve final event step 1491)."""
+    if step >= NGRAM_ADAM_PERIOD8_START:
+        return (step - NGRAM_ADAM_PERIOD8_START) % 8 == 7
     if step >= NGRAM_ADAM_PERIOD4_START:
         return step % 4 == 3
     return step % 2 == 1
@@ -163,20 +170,29 @@ def smooth(x: float) -> float:
 
 def ngram_step_schedule(step: int, scheduled_iters: int, total_steps: int) -> tuple[float, float, float, float, float]:
     """Learning rate and decay multipliers, beta2, row bias correction and hit damping."""
-    if step >= NGRAM_ADAM_PERIOD4_START:
+    if step >= NGRAM_ADAM_PERIOD8_START:
+        event = (
+            NGRAM_ADAM_PERIOD4_START // 2
+            + (NGRAM_ADAM_PERIOD8_START - NGRAM_ADAM_PERIOD4_START) // 4
+            + (step + 1 - NGRAM_ADAM_PERIOD8_START) // 8
+        )
+        beta2, base_decay, cadence, lr_scale = NGRAM_ADAM_BETA2 ** 4, NGRAM_WD_MUL_PERIOD8, 8, NGRAM_LR_SCALE_PERIOD8
+    elif step >= NGRAM_ADAM_PERIOD4_START:
         event = NGRAM_ADAM_PERIOD4_START // 2 + (step + 1 - NGRAM_ADAM_PERIOD4_START) // 4
-        beta2, base_decay, cadence = NGRAM_ADAM_BETA2 ** 2, NGRAM_WD_MUL_PERIOD4, 4
+        beta2, base_decay, cadence, lr_scale = NGRAM_ADAM_BETA2 ** 2, NGRAM_WD_MUL_PERIOD4, 4, 1.0
     else:
         event = (step + 1) // 2
-        beta2, base_decay, cadence = NGRAM_ADAM_BETA2, NGRAM_WD_MUL, 2
+        beta2, base_decay, cadence, lr_scale = NGRAM_ADAM_BETA2, NGRAM_WD_MUL, 2, 1.0
 
     progress = min(1.0, (step + 1) / max(1, scheduled_iters))
     maturity = smooth((event - 8) / 72.0)
     cooldown = smooth((progress - 0.64) / 0.36)
     transition = smooth((step - 288) / 112.0)
-    rate = NGRAM_LR_MUL * (1.0 + maturity * (0.035 + 0.022 * transition) - 0.025 * cooldown)
-    ratio = NGRAM_LR_MUL / rate
-    decay = base_decay * ratio * ratio
+    base_rate = NGRAM_LR_MUL * (1.0 + maturity * (0.035 + 0.022 * transition) - 0.025 * cooldown)
+    rate = base_rate * lr_scale
+    ratio = NGRAM_LR_MUL / base_rate
+    rate_ratio = NGRAM_LR_MUL / rate
+    decay = base_decay * rate_ratio * rate_ratio
 
     # Bound the first update to a rare row independently of the rate for established rows.
     global_bc = math.sqrt(1.0 - beta2 ** max(1, event))

@@ -247,6 +247,7 @@ def main():
         world_size=env.world_size,
         rank=env.rank,
         device=env.device,
+        ngram_cache_rows=2 * MAX_CYCLE_STEPS * max_step_tokens,
     ).cuda()
     assert model._moe_f8_col.stride() == (model._moe_f8_col.size(1) * model._moe_f8_col.size(2), 1, model._moe_f8_col.size(1)), \
         f"[moe] the column-major expert cache lost its layout in .cuda(): stride {model._moe_f8_col.stride()}"

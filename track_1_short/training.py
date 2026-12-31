@@ -10,7 +10,7 @@ import torch.distributed as dist
 
 from track_1_short.config import BLOCK_SIZE, VIRTUAL_SEQ_CAP, paired_window_tokens, short_bwd_window_tokens
 from track_1_short.model.gpt import ForwardScheduleConfig
-from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START, smooth
+from track_1_short.ngram_table import NGRAM_ADAM_PERIOD4_START, NGRAM_ADAM_PERIOD8_START, smooth
 from track_1_short.optim.anvil import RAIL_ENGAGE_STEP, RAIL_FAST_BETA, RAIL_FAST_WEIGHT, AnvilAndAdam, AnvilBank
 from track_1_short.perf.row_prefetch import RowPrefetch
 from track_1_short.sampled_softmax import SampledLoss
@@ -23,12 +23,16 @@ VALUE_EMBED_LR_MUL = 70.0
 VALUE_EMBED_BETAS = (0.75, 0.95)
 VALUE_EMBED_WD_MUL = 5.0
 VALUE_EMBED_WD_MUL_PERIOD4 = 10.0
+VALUE_EMBED_WD_MUL_PERIOD8 = 10.0
+VALUE_EMBED_LR_SCALE_PERIOD8 = 2.0 ** 0.5
 
 
-def value_embed_betas_and_wd_mul(step: int) -> tuple[tuple[float, float], float]:
+def value_embed_betas_and_wd_mul(step: int) -> tuple[tuple[float, float], float, float]:
+    if step >= NGRAM_ADAM_PERIOD8_START:
+        return (VALUE_EMBED_BETAS[0] ** 4, VALUE_EMBED_BETAS[1] ** 4), VALUE_EMBED_WD_MUL_PERIOD8, VALUE_EMBED_LR_SCALE_PERIOD8
     if step >= NGRAM_ADAM_PERIOD4_START:
-        return (VALUE_EMBED_BETAS[0] ** 2, VALUE_EMBED_BETAS[1] ** 2), VALUE_EMBED_WD_MUL_PERIOD4
-    return VALUE_EMBED_BETAS, VALUE_EMBED_WD_MUL
+        return (VALUE_EMBED_BETAS[0] ** 2, VALUE_EMBED_BETAS[1] ** 2), VALUE_EMBED_WD_MUL_PERIOD4, 1.0
+    return VALUE_EMBED_BETAS, VALUE_EMBED_WD_MUL, 1.0
 
 
 class TrainingManager():
@@ -263,8 +267,9 @@ class TrainingManager():
                 p_cfg.adam_betas = (0.5, 0.95 - 0.032 * refresh)
             elif p_cfg.label == "value_embeds":
                 # By step, not by the run's cadence: warmup (which updates on every Adam step) then
-                # compiles the Adam step for both beta pairs.
-                p_cfg.adam_betas, p_cfg.wd_mul = value_embed_betas_and_wd_mul(step)
+                # compiles the Adam step for all beta pairs.
+                p_cfg.adam_betas, p_cfg.wd_mul, ve_lr_scale = value_embed_betas_and_wd_mul(step)
+                p_cfg.lr *= ve_lr_scale
 
         table_event = row_prefetch.optimizer_event(step, lr=self.adam_defaults["lr"] * step_lr * self.adam_lr_gain * self.ngram_lr_gain,
                                                    weight_decay=self.adam_defaults["weight_decay"],
