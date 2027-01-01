@@ -22,7 +22,7 @@ from torch import Tensor
 
 BANK_SCALAR_SLOTS = 8
 # The 0-D per-bank scalars, in their order in a bank's part of the buffer.
-BANK_SCALAR_FIELDS = ("momentum", "eff_wd", "fast_beta", "fast_weight")
+BANK_SCALAR_FIELDS = ("momentum", "eff_wd", "fast_beta", "fast_weight", "radial", "angular", "writer_r", "writer_a")
 
 
 class BankScalarStaging:
@@ -42,8 +42,8 @@ class BankScalarStaging:
     def scalars(self, bank: int) -> dict[str, Tensor]:
         """Bank `bank`'s 0-D device scalars, by field name."""
         num_fields = len(BANK_SCALAR_FIELDS)
-        views = self.device_buffer[bank * num_fields:(bank + 1) * num_fields].unbind(0)
-        return dict(zip(BANK_SCALAR_FIELDS, views))
+        row = self.device_buffer[bank * num_fields:(bank + 1) * num_fields]
+        return dict(zip(BANK_SCALAR_FIELDS[:4], row[:4].unbind(0)), geo=row[4:])
 
     def eff_lr(self, bank: int) -> Tensor:
         """Bank `bank`'s per-matrix learning rates, [chunk, 1, 1] on the device."""

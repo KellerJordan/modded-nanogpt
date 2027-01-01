@@ -3,6 +3,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import os
 from track_1_short import fast_spec as spec
+from track_1_short.optim import geo
 from typing import Protocol
 
 import torch
@@ -226,6 +227,10 @@ class AnvilBank:
     split_baddbmm: bool
     red_dim: int
     margin: float         # the cascade's Frobenius margin (1.1 for moe_bank, FROBENIUS_MARGIN elsewhere)
+
+    geo: Tensor  # [reader radial, reader angular, writer radial, writer angular]
+    rank: int
+    scratch: Tensor | None  # four scalars per tile for the feed-forward banks
 
     def mutated(self) -> dict[str, Tensor]:
         """What the update writes."""
@@ -478,6 +483,9 @@ class AnvilAndAdam:
                 **self.live_bank_state(cfg.label),
                 **self.bank_scalars.scalars(i),
                 eff_lr=self.bank_scalars.eff_lr(i),
+                rank=self.rank,
+                scratch=(torch.empty(4 * param.numel() // (self.world_size * geo.BLOCK),device=device,dtype=torch.float32)
+                         if cfg.label in ("mlp_bank", "moe_bank") else None),
                 beta2=cfg.beta2,
                 split_baddbmm=chunk_shape[-2] >= SPLIT_BADDBMM_MIN_ROWS,
                 red_dim=-1 if chunk_shape[-2] >= chunk_shape[-1] else -2,
@@ -499,7 +507,8 @@ class AnvilAndAdam:
         for label in self.banks:
             cfg = self.param_cfgs[self._param_by_label[label]]
             # The products keep the eager code's order (lr_mul * matrix multiplier * lr).
-            fields.append((cfg.momentum, cfg.wd_mul * cfg.weight_decay * cfg.lr, self.fast_beta, self.fast_weight))
+            gains = self.geo_gains
+            fields.append((cfg.momentum, cfg.wd_mul * cfg.weight_decay * cfg.lr, self.fast_beta, self.fast_weight, *gains))
             per_matrix = cfg.per_matrix_lr_mul or [1.0] * cfg.chunk_size
             eff_lrs.append([cfg.lr_mul * m * cfg.lr for m in per_matrix])
         self.bank_scalars.upload(fields, eff_lrs)
@@ -912,7 +921,7 @@ class AnvilAndAdam:
 
     @staticmethod
     @torch.compile(dynamic=False, fullgraph=True)
-    def _equalize_and_decay_update(p, mantissa, v_chunk, lane_energy, beta2, red_dim, wd_tensor, lr_tensor, gate_src):
+    def _equalize_and_decay_update(p, mantissa, v_chunk, lane_energy, beta2, red_dim, wd_tensor, lr_tensor, gate_src, proposal_only=False):
         """Fused lane equalizer + sign-aligned cautious decay update without writing v_chunk back."""
         assert p.dtype == mantissa.dtype == torch.uint16
         lane_power = v_chunk.float().square().mean(dim=red_dim, keepdim=True)
@@ -928,7 +937,10 @@ class AnvilAndAdam:
         p_precise_raw = (p.to(torch.uint32) << 16) | mantissa.to(torch.uint32)
         p_precise = p_precise_raw.view(torch.float32)
         aligned = (gate_src.float() * p_precise) >= 0
-        p_precise.copy_(p_precise - (p_precise * aligned * wd_factor * lr_factor) - (update * lr_factor))
+        proposal = p_precise - (p_precise * aligned * wd_factor * lr_factor) - (update * lr_factor)
+        if proposal_only:
+            return proposal
+        p_precise.copy_(proposal)
         p.copy_((p_precise_raw >> 16).to(torch.uint16))
         mantissa.copy_(p_precise_raw.to(torch.uint16))
 
@@ -1013,7 +1025,14 @@ def anvil_bank_update(bank: AnvilBank):
     if bank.label in spec.BANKS:
         old=spec.master(bank)
     apply_tangent = bank.label == "mlp_bank" and MLP_TANGENT_GAIN != 0
-    if B3_OPT and not apply_tangent:
+    if bank.scratch is not None:
+        assert B3_OPT and not apply_tangent and bank.label not in spec.BANKS
+        proposal = AnvilAndAdam._equalize_and_decay_update(
+            bank.p_slice.view(torch.uint16), bank.mantissa, v_chunk, bank.lane_energy,
+            bank.beta2, bank.red_dim, bank.eff_wd, bank.eff_lr, bank.velocity[1], True,
+        )
+        geo.finish(bank, proposal)
+    elif B3_OPT and not apply_tangent:
         # 2+3. Fused per-lane energy equalizer + sign-aligned cautious decay update.
         AnvilAndAdam._equalize_and_decay_update(
             bank.p_slice.view(torch.uint16), bank.mantissa, v_chunk, bank.lane_energy,

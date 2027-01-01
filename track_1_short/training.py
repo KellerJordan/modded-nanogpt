@@ -245,6 +245,14 @@ class TrainingManager():
     def step_optimizers(self, step: int, row_prefetch: RowPrefetch,
                         deferred_labels: frozenset[str]) -> dict[str, torch.futures.Future]:
         """The optimizer step; returns the gathers of `deferred_labels` it left in flight."""
+        # Apply Geo only to the feed-forward banks. Let the zero-initialized
+        # output projections establish their scale before rotating them.
+        gains = (0.25, 0.7)
+        matrix_lr_gain = 1.15
+        if step >= round(0.61 * self.schedule.total_steps):
+            gains = (0.25, 0.625)
+            matrix_lr_gain = 1.075
+        self.optimizer.geo_gains = gains + ((1., 1.) if step < 64 else gains)
         step_lr = self.schedule.get_lr(step) * self.global_lr_gain
         rail_beta = get_rail_beta(step, self.schedule.total_steps)
         # Before the engage step ANVIL reads the fast rail alone, on the scheduled beta.
@@ -258,7 +266,7 @@ class TrainingManager():
         for param, p_cfg in self.optimizer.param_cfgs.items():
             p_cfg.lr = p_cfg.initial_lr * step_lr * (self.adam_lr_gain if p_cfg.optim == "adam" else 1.)
             if p_cfg.optim == "anvil":
-                p_cfg.lr *= self.parity_lr[step % 2]
+                p_cfg.lr *= self.parity_lr[step % 2] * matrix_lr_gain
                 p_cfg.momentum = rail_beta
             elif p_cfg.label == "embed":
                 # Refresh the input embedding's inherited second moment just after untie.
