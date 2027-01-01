@@ -1114,6 +1114,8 @@ class AttnArgs:
     ve_gate_w: torch.Tensor
     precomputed_ve_gate: torch.Tensor | None = None
     qkv_fp8: bool = False
+    head_dim: int = 128
+    is_narrow: bool = False
 
 import hashlib
 from kernels import get_kernel
@@ -1151,30 +1153,50 @@ class CausalSelfAttention(nn.Module):
         ve, sa_lambdas, key_offset = attn_args.ve, attn_args.sa_lambdas, attn_args.key_offset
         seqlens, attn_scale, bm_size = attn_args.seqlens, attn_args.attn_scale, attn_args.bm_size
         attn_gate_w, ve_gate_w = attn_args.attn_gate_w, attn_args.ve_gate_w
+        H = self.num_heads
+        D = attn_args.head_dim
+        is_narrow = attn_args.is_narrow
 
-        qkv_weight = sa_lambdas[0] * qkvo_w[:self.dim * 3].type_as(x)
+        if is_narrow:
+            # Narrow middle layer: qkvo_w has shape (4, H*D, model_dim); keep O contiguous (H*D, model_dim).
+            qkv_weight = sa_lambdas[0] * qkvo_w[:3].reshape(3 * H * D, self.dim).type_as(x)
+            o_weight_t = sa_lambdas[1] * qkvo_w[3].type_as(x)
+        else:
+            qkv_weight = sa_lambdas[0] * qkvo_w[:self.dim * 3].type_as(x)
+            o_weight_t = None
         if self.training and attn_args.qkv_fp8 and T >= 49152:
             qkv = fp8_qkv_forward(x, qkv_weight)
         else:
             qkv = F.linear(x, qkv_weight)
+        k_shift = args.k_shift_heads if key_offset else 0
         if self.training:
-            q, k, v = HeadTransform.apply(qkv, cos, sin, key_offset)
+            q, k, v = HeadTransform.apply(qkv, cos, sin, k_shift, D)
         else:
-            q, k, v = qkv.view(B, T, 3 * self.num_heads, self.head_dim).chunk(3, dim=-2)
+            q, k, v = qkv.view(B, T, 3 * H, D).chunk(3, dim=-2)
             q, k = norm(q), norm(k) # QK norm @Grad62304977
             q, k = rotary(q, cos, sin), rotary(k, cos, sin)
-            if key_offset:
-                # shift keys forward for the stationary head dims. Enables 1-layer induction.
-                k[:, 1:, :, self.head_dim // 4:self.head_dim // 2] = k[:, :-1, :, self.head_dim // 4:self.head_dim // 2].clone()
-                k[:, 1:, :, 3 * self.head_dim // 4:] = k[:, :-1, :, 3 * self.head_dim // 4:].clone()
+            if k_shift > 0:
+                # Shift forward keys on heads 0..k_shift-1 for the stationary NoPE dims (enables 1-layer induction).
+                ks = k[:, :, :k_shift, :]
+                c0, c1, c2, c3 = ks.split(D // 4, dim=-1)
+                c1 = torch.cat((c1[:, :1], c1[:, :-1]), dim=1)
+                c3 = torch.cat((c3[:, :1], c3[:, :-1]), dim=1)
+                k = torch.cat((torch.cat((c0, c1, c2, c3), dim=-1), k[:, :, k_shift:, :]), dim=-2)
         if is_mudd:
             v = v + v_mudd
         if ve is not None and ve_gate_w is not None:
             if attn_args.precomputed_ve_gate is not None:
                 ve_gate_out = attn_args.precomputed_ve_gate + 2.0
             else:
-                ve_gate_out = 2 * torch.sigmoid(F.linear(x[..., :ve_gate_w.size(-1)], ve_gate_w)).view(B, T, self.num_heads, 1)
+                ve_gate_out = 2 * torch.sigmoid(F.linear(x[..., :ve_gate_w.size(-1)], ve_gate_w)).view(B, T, H, 1)
             v = v + ve_gate_out * ve.view_as(v) # @ KoszarskyB & @Grad62304977
+        if key_offset and args.v_shift_heads > 0:
+            # Causal reverse-association heads: shift complete V (content + MUDD + VE) forward by 1 on heads k_shift..k_shift+v_shift-1.
+            vs_start = args.k_shift_heads
+            vs_end = vs_start + args.v_shift_heads
+            vs = v[:, :, vs_start:vs_end, :]
+            vs_shifted = torch.cat((vs[:, :1], vs[:, :-1]), dim=1)
+            v = torch.cat((v[:, :, :vs_start, :], vs_shifted, v[:, :, vs_end:, :]), dim=-2)
 
         max_len = args.train_max_seq_len if self.training else (args.val_batch_size // (grad_accum_steps * world_size))
 
@@ -1188,10 +1210,10 @@ class CausalSelfAttention(nn.Module):
         y = flash_attn_interface.flash_attn_varlen_func(q, k, v, cu_seqlens_q=seqlens, cu_seqlens_k=seqlens,
                                                         max_seqlen_q=max_len, max_seqlen_k=max_len,
                                                         causal=True, softmax_scale=attn_scale, window_size=(bm_size, 0))
-        y = y.view(B, T, self.num_heads, self.head_dim)
-        y = y * torch.sigmoid(F.linear(x[..., :attn_gate_w.size(-1)], attn_gate_w)).view(B, T, self.num_heads, 1)
-        y = y.contiguous().view(B, T, self.num_heads * self.head_dim) # re-assemble all head outputs side by side
-        y = F.linear(y, sa_lambdas[1] * qkvo_w[self.dim * 3:].type_as(y))  # sa_lambdas[1] pre-multiplied to O @shenberg
+        y = y.view(B, T, H, D)
+        y = y * torch.sigmoid(F.linear(x[..., :attn_gate_w.size(-1)], attn_gate_w)).view(B, T, H, 1)
+        y = y.contiguous().view(B, T, H * D) # re-assemble all head outputs side by side
+        y = (y @ o_weight_t) if is_narrow else F.linear(y, sa_lambdas[1] * qkvo_w[self.dim * 3:].type_as(y))  # sa_lambdas[1] pre-multiplied to O @shenberg
         return y
 
 # -----------------------------------------------------------------------------
@@ -1234,12 +1256,23 @@ class GPT(nn.Module):
 
         # Parameter banks for sharded optimization, by @chrisjmccormick
         hdim = num_heads * head_dim
+        narrow_hdim = num_heads * args.narrow_mid_head_dim
         mlp_hdim = 4 * model_dim
 
-        # Attention bank: stores QKVO weights for all 16 attention layers
-        self.attn_bank = nn.Parameter(torch.empty(num_layers, 4 * model_dim, hdim))  # (16, 4096, 1024)
-        self.attn_bank.reshape = (num_layers * 4, hdim, hdim)  # (64, 1024, 1024) -> 64/8=8 per GPU
+        # Narrow the 6 non-VE short-window middle attention layers (5..10) to head_dim=64.
+        self._narrow_layers = set(range(5, 11))
+        self._wide_layer_ids = [i for i in range(num_layers) if i not in self._narrow_layers]
+        self._narrow_layer_ids = [i for i in range(num_layers) if i in self._narrow_layers]
+
+        # Full-width attention bank: 10 wide layers (0..4, 11..15) -> 40/8=5 matrices per GPU
+        self.attn_bank = nn.Parameter(torch.empty(len(self._wide_layer_ids), 4 * model_dim, hdim))
+        self.attn_bank.reshape = (len(self._wide_layer_ids) * 4, hdim, hdim)
         self.attn_bank.label = 'attn_bank'
+
+        # Narrow middle attention bank: 6 narrow layers (5..10) -> 24/8=3 matrices per GPU
+        self.attn_bank_narrow = nn.Parameter(torch.empty(len(self._narrow_layer_ids), 4, narrow_hdim, model_dim))
+        self.attn_bank_narrow.reshape = (len(self._narrow_layer_ids) * 4, narrow_hdim, model_dim)
+        self.attn_bank_narrow.label = 'attn_bank_narrow'
 
         # MLP bank: stores c_fc and c_proj for all 16 MLP layers
         self.mlp_bank = nn.Parameter(torch.empty(num_layers, 2, mlp_hdim, model_dim))  # (16, 2, 4096, 1024)
@@ -1252,14 +1285,18 @@ class GPT(nn.Module):
         with torch.no_grad():
             self.attn_bank[:, :model_dim * 3, :].uniform_(-bound, bound)  # QKV
             self.attn_bank[:, model_dim * 3:, :].zero_()  # O
+            self.attn_bank_narrow[:, :3, :, :].uniform_(-bound, bound)  # QKV (narrow 64d)
+            self.attn_bank_narrow[:, 3, :, :].zero_()  # O (narrow 64d)
             std_mlp = 0.5 * model_dim ** -0.5
             bound_mlp = (3 ** 0.5) * std_mlp
             self.mlp_bank[:, 0, :, :].uniform_(-bound_mlp, bound_mlp)  # c_fc
             self.mlp_bank[:, 1, :, :].zero_()  # c_proj - zero init suggested by @Grad62304977
 
-        # Single attention module (weights come from attn_bank)
+        # Single attention module (weights come from attn_bank / attn_bank_narrow)
+        assert args.k_shift_heads + args.v_shift_heads <= num_heads
         self.attn = CausalSelfAttention(model_dim, head_dim, num_heads)
         self.yarn = Yarn(head_dim, max_seq_len)
+        self.yarn_narrow = Yarn(args.narrow_mid_head_dim, max_seq_len)
 
         # lm_head: transposed CastedLinearT for faster gradient accumulation
         use_fp8 = not os.environ.get("DISABLE_FP8", False)
@@ -1375,7 +1412,13 @@ class GPT(nn.Module):
         key_offset = [b==long_bm for b in bm_sizes] # apply partial key offset to long windows
 
         # Unbind parameter banks
-        attn_weights = self.attn_bank.unbind(0)  # 16 tensors of [4096, 1024]
+        wide_attn_w = self.attn_bank.unbind(0)
+        narrow_attn_w = self.attn_bank_narrow.unbind(0)
+        attn_weights: list[Tensor | None] = [None] * self.num_layers
+        for idx, layer in enumerate(self._wide_layer_ids):
+            attn_weights[layer] = wide_attn_w[idx]
+        for idx, layer in enumerate(self._narrow_layer_ids):
+            attn_weights[layer] = narrow_attn_w[idx]
         mlp_all = self.mlp_bank.flatten(0, 1).unbind(0)  # 32 tensors of [4096, 1024]
         mlp_fcs = mlp_all[0::2]    # even indices: c_fc
         mlp_projs = mlp_all[1::2]  # odd indices: c_proj
@@ -1422,20 +1465,25 @@ class GPT(nn.Module):
         skip_connection = None  # layer-4 output snapshot for post-loop MUDD
 
         skip_idx = 0
+        narrow_attn_scale_mul = math.sqrt(self.attn.head_dim / args.narrow_mid_head_dim)
         for i in range(self.num_layers):
+            is_narrow = i in self._narrow_layers
+            yarn_i = self.yarn_narrow if is_narrow else self.yarn
             attn_args = AttnArgs(
                 ve=ve_list[i],
                 sa_lambdas=sa_lambdas[i],
                 seqlens=seqlens,
                 bm_size=bm_sizes[i],
-                cos=self.yarn.cos,
-                sin=self.yarn.sin,
-                attn_scale=self.yarn.attn_scale,
+                cos=yarn_i.cos,
+                sin=yarn_i.sin,
+                attn_scale=yarn_i.attn_scale * (narrow_attn_scale_mul if is_narrow else 1.0),
                 key_offset=key_offset[i],
                 attn_gate_w=ag[i],
                 ve_gate_w=ve_gates[i],
                 precomputed_ve_gate=next_ve_gate,
                 qkv_fp8=(ws_long <= 13),
+                head_dim=args.narrow_mid_head_dim if is_narrow else self.attn.head_dim,
+                is_narrow=is_narrow,
             )
             next_ve_gate = None
             if i in skip_out:
@@ -1818,8 +1866,9 @@ class TrainingManager():
         self.model = model
 
         self.param_table = {
-            "attn_bank":      {"optim": "normuon", "comms": "sharded"},
-            "mlp_bank":       {"optim": "normuon", "comms": "sharded"},
+            "attn_bank":        {"optim": "normuon", "comms": "sharded"},
+            "attn_bank_narrow": {"optim": "normuon", "comms": "sharded"},
+            "mlp_bank":         {"optim": "normuon", "comms": "sharded"},
             "scalars":        {"optim": "adam", "comms": "replicated", "adam_betas": [0.9, 0.99], "lr_mul": 5.0, "wd_mul": 0.0},
             "smear_gate":     {"optim": "adam", "comms": "replicated", "adam_betas": [0.9, 0.99], "lr_mul": 0.01, "wd_mul": 0.0},
             "skip_gate_bank": {"optim": "adam", "comms": "replicated", "adam_betas": [0.9, 0.99], "lr_mul": 0.01, "wd_mul": 0.0},
@@ -1844,7 +1893,7 @@ class TrainingManager():
             "value_embeds", "embed2", "bigram_embed",
             "dense_w1",
             "lm_head", "embed",
-            "attn_bank", "mlp_bank",
+            "attn_bank", "attn_bank_narrow", "mlp_bank",
         ]
 
         adam_defaults = dict(lr=0.004, eps=1e-8, weight_decay=0.005)
@@ -1908,6 +1957,7 @@ class TrainingManager():
         # only apply yarn for first few
         if new_ws_long != self.ws_long and new_ws_long<=13:
             self.model.yarn.apply(self.ws_long, new_ws_long)
+            self.model.yarn_narrow.apply(self.ws_long, new_ws_long)
 
         new_batch_size = get_bs(step)
         if new_batch_size != self.batch_size:
@@ -1946,6 +1996,7 @@ class TrainingManager():
         self.ws_short, self.ws_long = get_ws(0)
         self.batch_size = get_bs(0)
         self.model.yarn.reset()
+        self.model.yarn_narrow.reset()
         if _sparse_comms_active():
             self.row_update_mask = np.zeros(args.bigram_vocab_size, dtype=np.uint8)
             self.sparse_counts_state = None
@@ -2000,9 +2051,12 @@ class Hyperparameters:
     train_max_seq_len: int = 128 * 16 * 2 # doubled to enable longer window sizes
     val_batch_size: int = 4 * 64 * 1024 * 8
     # optimization
-    num_scheduled_iterations: int = 4125  # reduced from 4700 (v8 crosses 2.92 at step ~4544, 120 step margin)
+    num_scheduled_iterations: int = 4225  # 4,250 total updates (4,225 scheduled + 25 extension)
     num_extension_iterations: int = 25  # number of steps to continue training at final lr and ws
     num_iterations: int = num_scheduled_iterations + num_extension_iterations
+    narrow_mid_head_dim: int = 64  # head_dim on non-VE middle short-window layers 5..10
+    k_shift_heads: int = 2  # forward-shifted K heads (0..1) on long-window layers
+    v_shift_heads: int = 2  # causal reverse-shifted V+VE heads (2..3) on long-window layers
     cooldown_frac: float = 0.70  # fraction of num_scheduled_iterations spent cooling down the learning rate
     split_embed_frac: float = 2/3/4
     # evaluation and logging
@@ -2086,6 +2140,7 @@ model.attn_gate_bank.data = model.attn_gate_bank.data.bfloat16()
 model.ve_gate_bank.data = model.ve_gate_bank.data.bfloat16()
 model.skip_gate_bank.data = model.skip_gate_bank.data.bfloat16()
 model.attn_bank.data = model.attn_bank.data.bfloat16()
+model.attn_bank_narrow.data = model.attn_bank_narrow.data.bfloat16()
 model.mlp_bank.data = model.mlp_bank.data.bfloat16()
 model.dense_w1.data = model.dense_w1.data.bfloat16()
 model.dense_w2.data = model.dense_w2.data.bfloat16()
@@ -2105,6 +2160,8 @@ initial_state = dict(model=copy.deepcopy(model.state_dict()),
                      optimizer=training_manager.get_state()) # save the initial state
 initial_yarn = {name: getattr(model.yarn, name).clone() for name in ("cos", "sin", "angular_freq")}
 initial_yarn_scale = model.yarn.attn_scale
+initial_yarn_narrow = {name: getattr(model.yarn_narrow, name).clone() for name in ("cos", "sin", "angular_freq")}
+initial_yarn_narrow_scale = model.yarn_narrow.attn_scale
 train_loader = distributed_data_generator(args.train_files, args.train_bs_schedule[0], args.train_max_seq_len, grad_accum_steps=grad_accum_steps)
 val_loader = distributed_data_generator(args.val_files, args.val_batch_size, -1, grad_accum_steps=grad_accum_steps, align_to_bos=False)
 
@@ -2146,11 +2203,14 @@ for parameter, state in initial_state["optimizer"]["param_states"].items():
 for name, value in initial_yarn.items():
     assert torch.equal(value, getattr(model.yarn, name)), name
 assert initial_yarn_scale == model.yarn.attn_scale
+for name, value in initial_yarn_narrow.items():
+    assert torch.equal(value, getattr(model.yarn_narrow, name)), name
+assert initial_yarn_narrow_scale == model.yarn_narrow.attn_scale
 assert not training_manager.optimizer.split_embed
 if _sparse_comms_active():
     assert np.count_nonzero(training_manager.row_update_mask) == 0
 print0(f"warmup_reset_verified model_tensors={len(initial_state['model'])} optimizer_tensors={state_tensor_count} yarn=True sparse_mask=True", console=True)
-del restored_optimizer, initial_yarn, initial_yarn_scale
+del restored_optimizer, initial_yarn, initial_yarn_scale, initial_yarn_narrow, initial_yarn_narrow_scale
 
 del val_loader, train_loader, initial_state
 model.train()
