@@ -14,7 +14,7 @@ Update cycles: the table only changes at its Adam events (is_update_step: every 
 4th step from NGRAM_ADAM_PERIOD4_START). A *cycle* is the run of steps up to and including one event.
 Every row a cycle reads is fetched ONCE, right after the previous event, into the model's
 `ngram_cache` -- that is exact, since nothing changes the table in between. The fetch is a row pull
-(sharded_rows.py): request (the cycle's sorted-unique row ids, "want"; cache slot i holds row want[i]),
+(sharded_rows.py): request (the cycle's sorted-unique row ids, "want"; cache order is peers then local),
 exchange_ids, then land -- owners serve the asked rows from their (just updated) shard into the cache;
 the rows this rank owns itself are read locally and never go on the wire.
 
@@ -39,6 +39,8 @@ in order, synchronously.
 Provenance: record #360 (ANVIL2): table size, two-channel layout, hashes, beta1 = 0 row-RMS Adam,
 the per-cycle row cache and pull, the period-4 cadence.
 """
+import triton
+import triton.language as tl
 import numpy as np
 import torch
 import torch.distributed as dist
@@ -149,6 +151,20 @@ def adam_beta2_and_wd_mul(step: int) -> tuple[float, float]:
 # -----------------------------------------------------------------------------
 # The table
 
+@triton.jit(do_not_specialize=["size", "n", "lo", "hi"])
+def _peer_slots(want, ids, out, size, n, lo, hi, BITS: tl.constexpr, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row = tl.load(ids + i, i < size, other=0)
+    # Every requested row is present. Find its greatest index with want[index] <= row.
+    pos = tl.full((BLOCK,), 0, tl.int32)
+    for k in tl.static_range(BITS):
+        probe = pos + (1 << (BITS - 1 - k))
+        key = tl.load(want + tl.minimum(probe, n - 1))
+        pos = tl.where((probe < n) & (key <= row), probe, pos)
+    slot = tl.where(pos < lo, pos, tl.where(pos < hi, pos + (n - hi), pos - (hi - lo)))
+    tl.store(out + i, slot, i < size)
+
+
 class NgramTable:
     """This rank's shard of the n-gram table, its Adam state, and the model's row cache.
 
@@ -209,7 +225,7 @@ class NgramTable:
 
     def land(self, pull: RowPull):
         """Stage 3: fetch the peers' rows from their shards as they are now, and write the pulled rows
-        into the cache in want order: peers' rows around our own block [lo:hi)."""
+        into the cache in wire order followed by our own block want[lo:hi]."""
         self.start_land(pull)
         self.complete_land()
 
@@ -218,7 +234,10 @@ class NgramTable:
         step serves right after the event's update and lands later, so the row exchange is queued on
         the NCCL stream ahead of the large bank gathers (optim/anvil.py SparseUpdate)."""
         assert self.landing is None
-        self.landing = (pull, *self.owners.start_fetch(pull, self.shard))
+        # The previous backward has finished reading this cache. Receive into the
+        # stable buffer used by the graphs instead of copying the full reply.
+        peers = pull.num_rows - (pull.hi - pull.lo)
+        self.landing = (pull, *self.owners.start_fetch(pull, self.shard, out=self.cache[:peers]))
 
     @torch.no_grad()
     def complete_land(self):
@@ -227,9 +246,7 @@ class NgramTable:
         self.landing = None
         work.wait()
         lo, hi, n = pull.lo, pull.hi, pull.num_rows
-        self.cache[:lo].copy_(received[:lo])
-        self.cache[hi:n].copy_(received[lo:])
-        torch.index_select(self.shard, 0, pull.want[lo:hi] - self.first_row, out=self.cache[lo:hi])
+        torch.index_select(self.shard, 0, pull.want[lo:hi] - self.first_row, out=self.cache[received.shape[0]:n])
         self.cached = pull
 
     def fill(self, want_host: np.ndarray) -> RowPull:
@@ -246,7 +263,15 @@ class NgramTable:
 
     def slots(self, pull: RowPull, row_ids: Tensor) -> Tensor:
         """Cache slots of `row_ids` ([2T] int32, device), all of which `pull` fetched."""
-        return torch.searchsorted(pull.want, row_ids, out_int32=True)
+        assert row_ids.is_contiguous() and pull.want.is_contiguous()
+        out = torch.empty_like(row_ids, dtype=torch.int32)
+        if row_ids.numel():
+            n = pull.num_rows
+            assert 0 < n <= 2**22
+            _peer_slots[(triton.cdiv(row_ids.numel(), 256),)](
+                pull.want, row_ids, out, row_ids.numel(), n, pull.lo, pull.hi,
+                BITS=22, BLOCK=256)
+        return out
 
     def eval_pulls(self, row_id_batches: list[Tensor]) -> list[RowPull]:
         """Pulls for eval batches (device row ids): the want lists are built on the device and all
@@ -307,13 +332,11 @@ class NgramTable:
         for slots, grad in self.pending:
             scatter_add_rows(grad, slots, per_slot)
         self.pending = []
-        # Everything but our own block, in want order: the reverse of the rows the pull received.
-        lo, hi = pull.lo, pull.hi
-        wire = torch.empty(pull.num_rows - (hi - lo), NGRAM_DIM, dtype=GRAD_WIRE_DTYPE, device=self.device)
-        wire[:lo].copy_(per_slot[:lo])
-        wire[lo:].copy_(per_slot[hi:])
+        # The peer prefix is already in wire order. Keep the local suffix in fp16.
+        peers = pull.num_rows - (pull.hi - pull.lo)
+        wire = per_slot[:peers].to(GRAD_WIRE_DTYPE)
         received, work = self.owners.send_grads(pull, wire)
-        self.grads_in_flight = (per_slot[lo:hi], received, work, wire)
+        self.grads_in_flight = (per_slot[peers:], received, work, wire)
 
     @torch.no_grad()
     def adam_update(self, step: int, lr: float, weight_decay: float, eps: float):
