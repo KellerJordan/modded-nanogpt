@@ -27,10 +27,14 @@ import torch.distributed as dist
 from torch import Tensor
 
 
-def all_to_all_rows(send: Tensor, send_counts: list[int], recv_counts: list[int], async_op: bool = False):
+def all_to_all_rows(send: Tensor, send_counts: list[int], recv_counts: list[int], async_op: bool = False, *, out: Tensor | None = None):
     """Rows send[sum(send_counts[:r]) : sum(send_counts[:r+1])] go to rank r; the rows received come
     back concatenated in rank order. Returns (received, work) with async_op, else received."""
-    out = send.new_empty((sum(recv_counts), *send.shape[1:]))
+    shape = (sum(recv_counts), *send.shape[1:])
+    if out is None:
+        out = send.new_empty(shape)
+    else:
+        assert out.shape == shape and out.is_contiguous() and out.dtype == send.dtype and out.device == send.device
     work = dist.all_to_all_single(out, send, output_split_sizes=recv_counts, input_split_sizes=send_counts,
                                   async_op=async_op)
     return (out, work) if async_op else out
@@ -91,7 +95,7 @@ class RowOwners:
                                                         async_op=True)
 
     @torch.no_grad()
-    def start_fetch(self, pull: RowPull, shard: Tensor) -> tuple[Tensor, object, Tensor]:
+    def start_fetch(self, pull: RowPull, shard: Tensor, *, out: Tensor | None = None) -> tuple[Tensor, object, Tensor]:
         """Stage 3, async: serve the rows asked of us from `shard` (this rank's rows, as they are now)
         and start receiving the rows we asked for, in pull.peer_rows() order. Returns (received, work,
         served); the caller holds all three until work is waited, which keeps the buffers alive."""
@@ -99,7 +103,7 @@ class RowOwners:
             pull.ids_exchange.wait()
             pull.ids_exchange = None
         served = shard.index_select(0, pull.asked - self.first_row)
-        received, work = all_to_all_rows(served, pull.recv_counts, pull.send_counts, async_op=True)
+        received, work = all_to_all_rows(served, pull.recv_counts, pull.send_counts, async_op=True, out=out)
         return received, work, served
 
     def send_grads(self, pull: RowPull, wire: Tensor):
